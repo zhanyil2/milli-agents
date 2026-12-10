@@ -24,7 +24,8 @@ def write_sample(folder: Path) -> list[Path]:
     targets = [folder.joinpath(*name.split("/")) for name in SAMPLE]
     made: list[Path] = []  # the files and folders this call created, in that order
     try:
-        present = [str(target) for target in targets if target.exists()]
+        # A link counts even when it leads nowhere: writing would go through it to somewhere else.
+        present = [str(target) for target in targets if target.exists() or target.is_symlink()]
         if present:
             raise SampleNotWritten(f"already exists: {', '.join(present)}. Nothing was written.")
         for name, target in zip(SAMPLE, targets, strict=True):

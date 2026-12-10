@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import copy
 import random
 
@@ -9,7 +10,7 @@ import pytest
 import yaml
 
 from milli_agents.cli import write_sample
-from milli_agents.config import ConfigError, dump_yaml, load_config, seconds
+from milli_agents.config import ConfigError, dump_yaml, load_config, parse_config, seconds
 
 pytestmark = pytest.mark.portability
 
@@ -399,12 +400,26 @@ def test_own_code_must_be_named_with_its_exact_capitals(tmp_path):
     "text",
     [
         "purpose: !!int abc\n",
+        'purpose: !!int ""\n',
+        'purpose: !!int "-"\n',
+        'purpose: !!float ""\n',
+        "purpose: !!bool maybe\n",
         "purpose: !!timestamp abc\n",
         "purpose: x\nbig: " + "9" * 5000 + "\n",
         "purpose: " + "[" * 3000 + "\n",
         "purpose: a\n---\npurpose: b\n",
     ],
-    ids=["int-tag", "timestamp-tag", "5000-digits", "3000-brackets", "two-documents"],
+    ids=[
+        "int",
+        "int-empty",
+        "int-sign",
+        "float-empty",
+        "bool",
+        "timestamp",
+        "5000-digits",
+        "3000-brackets",
+        "two-documents",
+    ],
 )
 def test_text_the_yaml_reader_cannot_build_is_refused_not_a_crash(tmp_path, text):
     assert "not valid YAML" in text_refused(tmp_path, text)
@@ -490,10 +505,15 @@ def test_a_list_used_as_a_name_is_refused(tmp_path):
     assert "name must be text" in text_problems(tmp_path, "purpose: x\nagents:\n  [a, b]: {model: m}\n")["agents"]
 
 
-def test_what_is_merged_in_may_be_set_again(tmp_path):
-    text = "base: &b {model: m}\npurpose: x\nagents:\n  trader: {<<: *b, model: n}\n"
-    assert "unknown setting" in text_problems(tmp_path, text)["base"]  # and nothing about `model` twice
-    assert text_loads(tmp_path, text.replace("base: &b {model: m}\n", "").replace("<<: *b, ", "")).agents
+def test_a_merge_supplies_what_is_not_set_and_what_is_set_again_wins(tmp_path):
+    text = "purpose: x\nagents:\n  trader: &t {model: m}\n  news: {<<: *t}\n  desk: {<<: *t, model: n}\n"
+    agents = text_loads(tmp_path, text).agents
+    assert (agents["news"].model, agents["desk"].model) == ("m", "n")
+
+
+def test_what_is_merged_in_is_looked_over_too(tmp_path):
+    said = text_problems(tmp_path, "purpose: x\nagents:\n  news:\n    <<: {model: a, model: b}\n")
+    assert "twice" in said["agents.news.model"]
 
 
 def test_a_setting_given_twice_is_named_with_its_whole_path(tmp_path):
@@ -501,9 +521,18 @@ def test_a_setting_given_twice_is_named_with_its_whole_path(tmp_path):
     assert "line 5" in said["agents.a.model"]
 
 
-def test_a_file_saved_as_utf16_loads(tmp_path):
+@pytest.mark.parametrize(
+    "raw",
+    [
+        START.encode("utf-16"),
+        codecs.BOM_UTF16_LE + START.encode("utf-16-le"),
+        codecs.BOM_UTF16_BE + START.encode("utf-16-be"),
+    ],
+    ids=["as-this-machine-writes-it", "little-endian", "big-endian"],
+)
+def test_a_file_saved_as_utf16_loads(tmp_path, raw):
     # What Windows PowerShell writes with `>`, and Notepad as "Unicode".
-    assert text_loads(tmp_path, START.encode("utf-16")).agents["trader"].model == "m"
+    assert text_loads(tmp_path, raw).agents["trader"].model == "m"
 
 
 def test_a_character_text_cannot_hold_is_refused_with_its_position(tmp_path):
@@ -579,3 +608,74 @@ def test_any_text_survives_being_written_out_and_read_back(tmp_path, ascii_only,
     file = tmp_path / "c.yaml"
     file.write_bytes(written.encode("utf-8"))
     assert load_config(file).optimize.slots["sizing"].params == params
+
+
+# ------------------------------------------------ what the second review found
+
+OWN = (
+    "purpose: research\nagents:\n  sizing: {}\noptimize:\n  target: local\n  slots:\n    sizing:\n"
+    "      algo: custom\n      code: ./my_rl/policy.py\n"
+)
+
+
+def own_params(tmp_path, params: str) -> str:
+    """A configuration whose own code is there, with these parameters."""
+    (tmp_path / "my_rl").mkdir(exist_ok=True)
+    (tmp_path / "my_rl" / "policy.py").write_text("", encoding="utf-8")
+    return OWN + f"      params: {params}\n"
+
+
+def test_a_whole_number_stays_whole_and_exact_whatever_its_zeros(tmp_path):
+    text = own_params(tmp_path, "{seed: 0123, big: 09007199254740993, minus: -007, eight: 08}")
+    params = text_loads(tmp_path, text).optimize.slots["sizing"].params
+    assert params == {"seed": 123, "big": 9007199254740993, "minus": -7, "eight": 8}
+    assert all(type(value) is int for value in params.values())
+
+
+@pytest.mark.parametrize(
+    ("params", "field", "says"),
+    [
+        ("{blob: !!binary /w==}", "optimize.slots.sizing.params.blob", "not bytes"),
+        ("{when: !!timestamp 2026-01-01}", "optimize.slots.sizing.params.when", "not date"),
+        ("{max_grad_norm: .inf}", "optimize.slots.sizing.params.max_grad_norm", "finite"),
+        ("{layers: [64, {dropout: .nan}]}", "optimize.slots.sizing.params.layers.1.dropout", "finite"),
+        ("{class_weight: {0: 1.0, 1: 5.0}}", "optimize.slots.sizing.params.class_weight.0", "quotes"),
+    ],
+    ids=["bytes", "date", "infinity", "not-a-number", "number-as-name"],
+)
+def test_own_code_parameters_are_plain_data_so_that_show_can_print_them(tmp_path, params, field, says):
+    assert says in text_problems(tmp_path, own_params(tmp_path, params))[field]
+
+
+def test_own_code_parameters_nested_very_deep_are_refused(tmp_path):
+    said = text_problems(tmp_path, own_params(tmp_path, "{a: " * 40 + "1" + "}" * 40))
+    ((field, message),) = said.items()
+    assert field.startswith("optimize.slots.sizing.params.a.a.a") and "deep" in message
+
+
+def test_own_code_parameters_with_number_names_in_quotes_load(tmp_path):
+    text = own_params(tmp_path, '{class_weight: {"0": 1.0, "1": 5.0}}')
+    assert text_loads(tmp_path, text).optimize.slots["sizing"].params == {"class_weight": {"0": 1.0, "1": 5.0}}
+
+
+def test_settings_given_in_code_follow_the_same_rule_for_names():
+    with pytest.raises(ConfigError) as caught:
+        parse_config(custom(params={"class_weight": {0: 1.0}}))
+    said = {p.field: p.message for p in caught.value.problems}
+    assert "must be text" in said["optimize.slots.sizing.params.class_weight"]
+
+
+def test_own_code_named_with_other_code_points_for_the_same_letters_is_refused(tmp_path):
+    # macOS opens a file under either form of an accented letter. Linux and Windows do not.
+    (tmp_path / "my_rl").mkdir()
+    (tmp_path / "my_rl" / "poli\u0301cy.py").write_text("", encoding="utf-8")  # i, then a combining accent
+    said = refused(tmp_path, custom(code="./my_rl/pol\u00edcy.py"))  # the one accented letter
+    assert "code points" in said["optimize.slots.sizing.code"]
+
+
+def test_a_number_too_large_to_hold_says_so(tmp_path):
+    slot = "      answers: [a, b]\n      reward: [{fn: pnl_net}]\n"
+    text = LEARNS.replace("total_usd: 120", "total_usd: " + "9" * 400) + slot
+    assert "too large" in text_problems(tmp_path, text)["optimize.budget.total_usd"]
+    text = LEARNS.replace("optimize:\n", "optimize:\n  rounds: {max: 1e30}\n") + slot
+    assert "too large" in text_problems(tmp_path, text)["optimize.rounds.max"]
