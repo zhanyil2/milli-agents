@@ -35,7 +35,7 @@ packages = ["src/milli_agents", "src/milli_rl"]
 testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
-    "portability: also run on macOS and Windows for every pull request (the full suite runs there each night)",
+    "portability: also run on macOS and Windows (a test without it runs on Linux only)",
 ]
 
 [tool.ruff]

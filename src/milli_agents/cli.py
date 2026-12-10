@@ -8,28 +8,63 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-import yaml
-
 from . import __version__
-from .config import ConfigError, load_config
+from .config import ConfigError, dump_yaml, load_config
 
 SAMPLE = ("milli-agents.yaml", "my_rl/policy.py")
 
 
+class SampleNotWritten(Exception):
+    """Why `write_sample` wrote nothing."""
+
+
 def write_sample(folder: Path) -> list[Path]:
-    """Write the sample configuration and its own-code file into `folder`.
-    Writes nothing when one of them is already there."""
+    """Write the sample configuration and its own-code file into `folder`: both, or neither.
+    Raises `SampleNotWritten` when one of them is already there or cannot be written."""
     targets = [folder.joinpath(*name.split("/")) for name in SAMPLE]
-    present = [str(t) for t in targets if t.exists()]
-    if present:
-        raise FileExistsError(", ".join(present))
-    for name, target in zip(SAMPLE, targets, strict=True):
-        source = resources.files("milli_agents") / "templates"
-        for part in name.split("/"):
-            source = source / part
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    made: list[Path] = []  # the files and folders this call created, in that order
+    try:
+        present = [str(target) for target in targets if target.exists()]
+        if present:
+            raise SampleNotWritten(f"already exists: {', '.join(present)}. Nothing was written.")
+        for name, target in zip(SAMPLE, targets, strict=True):
+            source = resources.files("milli_agents") / "templates"
+            for part in name.split("/"):
+                source = source / part
+            for missing in _missing_folders(target.parent):
+                missing.mkdir()
+                made.append(missing)
+            made.append(target)
+            target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    except OSError as error:
+        left = _take_back(made)
+        why = f"cannot write {error.filename or folder}: {error.strerror or type(error).__name__}"
+        after = f"Left behind: {', '.join(left)}." if left else "Nothing was written."
+        raise SampleNotWritten(f"{why}. {after}") from None
     return targets
+
+
+def _missing_folders(folder: Path) -> list[Path]:
+    """The folders on the way to `folder` that are not there yet, outermost first."""
+    missing: list[Path] = []
+    while not folder.exists() and folder != folder.parent:
+        missing.append(folder)
+        folder = folder.parent
+    return missing[::-1]
+
+
+def _take_back(made: list[Path]) -> list[str]:
+    """Remove what a failed `write_sample` created. Returns what could not be removed."""
+    left: list[str] = []
+    for path in reversed(made):
+        try:
+            if path.is_dir():
+                path.rmdir()
+            elif path.is_file():
+                path.unlink()
+        except OSError:
+            left.append(str(path))
+    return left
 
 
 def _check(args: argparse.Namespace) -> int:
@@ -51,18 +86,34 @@ def _check(args: argparse.Namespace) -> int:
 
 def _show(args: argparse.Namespace) -> int:
     data = load_config(args.config).to_dict()
-    if args.json:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
-    else:
-        print(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), end="")
+
+    def text(ascii_only: bool) -> str:
+        if args.json:
+            return json.dumps(data, indent=2, ensure_ascii=ascii_only) + "\n"
+        return dump_yaml(data, ascii_only=ascii_only)
+
+    # Sent to a file or a pipe, the output is ASCII, with every other character as an escape.
+    # What a redirected console does to other characters differs by system and by shell
+    # (Windows PowerShell re-encodes them), and ASCII is the same configuration through all
+    # of them. A screen that can show the characters gets them as they were written.
+    as_written = text(ascii_only=False)
+    sys.stdout.write(as_written if sys.stdout.isatty() and _can_show(sys.stdout, as_written) else text(ascii_only=True))
     return 0
+
+
+def _can_show(stream, text: str) -> bool:
+    try:
+        text.encode(stream.encoding or "ascii")
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
 
 
 def _init(args: argparse.Namespace) -> int:
     try:
         written = write_sample(args.folder)
-    except FileExistsError as present:
-        print(f"already exists: {present}. Nothing was written.", file=sys.stderr)
+    except SampleNotWritten as why:
+        print(why, file=sys.stderr)
         return 2
     for path in written:
         print(f"wrote {path}")
@@ -71,8 +122,8 @@ def _init(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # A console with a narrow encoding (a redirected Windows console, for one) cannot show
-    # every character of a purpose text. It then shows an escape and the program goes on.
+    # A path, or a value quoted in a refusal, can hold a character that a console with a
+    # narrow encoding cannot show. It then shows an escape and the program goes on.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
