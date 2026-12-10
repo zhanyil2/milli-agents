@@ -4,15 +4,13 @@ on:
   pull_request:
   push:
     branches: [main]
-  schedule:
-    - cron: "17 9 * * *" # each night: the full suite on all three systems
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -22,8 +20,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A macOS minute costs about ten times a Linux minute, so a pull request runs the
-        # full suite on Linux and the portability set on macOS and Windows.
+        # A macOS minute costs about ten times a Linux minute, so macOS and Windows run the
+        # tests marked `portability` and Linux runs them all. Today every test has the mark.
+        # When the first one without it arrives (training needs a GPU or minutes), add a
+        # nightly run of the full suite on all three, in a concurrency group of its own.
         include:
           - { os: ubuntu-latest, python: "3.11", set: full }
           - { os: ubuntu-latest, python: "3.13", set: full }
@@ -48,9 +48,8 @@ jobs:
         shell: bash
         env:
           SET: ${{ matrix.set }}
-          EVENT: ${{ github.event_name }}
         run: |
-          if [ "$SET" = "portability" ] && [ "$EVENT" != "schedule" ]; then
+          if [ "$SET" = "portability" ]; then
             python -m pytest -m portability
           else
             python -m pytest

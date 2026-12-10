@@ -1,15 +1,19 @@
 """The configuration of a milli-agents system: its schema, its defaults and its loader.
 
 `load_config(path)` is the way in. It reads one YAML file and returns a `Config`,
-or raises `ConfigError`, which lists every problem with the setting it is about.
+or raises `ConfigError`, which names the setting each problem is about. It works in
+three steps and reports everything a step finds: how the file is written, then each
+setting on its own, then the rules that hold across settings.
 """
 
 from __future__ import annotations
 
+import codecs
 import difflib
 import re
+import unicodedata
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 
 import yaml
@@ -183,6 +187,19 @@ class Custom(_Slot):
     reward: list[Reward] = Field(default_factory=list)
     params: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("code")
+    @classmethod
+    def _one_spelling_for_every_system(cls, code: str) -> str:
+        """The code travels with the configuration to wherever a round runs, so it is named
+        from the configuration's folder, in a form that is the same file on all three systems."""
+        if "\\" in code:
+            raise ValueError("write / between folders, not \\: that is the same path on every system")
+        if PurePosixPath(code).is_absolute() or PureWindowsPath(code).is_absolute() or PureWindowsPath(code).drive:
+            raise ValueError("must be a path from the configuration's folder, not from the root of a disk")
+        if ".." in PurePosixPath(code).parts:
+            raise ValueError("must stay inside the configuration's folder: no ..")
+        return code
+
 
 Slot = Annotated[AllAnswers | Grpo | Ppo | Sac | Custom, Field(discriminator="algo")]
 
@@ -262,7 +279,7 @@ class Problem:
 
 
 class ConfigError(Exception):
-    """A configuration that is refused. `problems` has every reason, not only the first."""
+    """A configuration that is refused. `problems` has everything the step that refused it found."""
 
     def __init__(self, source: Path | None, problems: list[Problem]):
         self.source = source
@@ -274,36 +291,128 @@ class ConfigError(Exception):
 
 
 # ------------------------------------------------------------------ the loader
+#
+# The YAML this reader takes differs from PyYAML's default in three ways. Each default
+# turned a line a user might well write into another value, without a word:
+#   - only true and false are true and false: yes, no, on and off are text
+#   - a number is decimal: 0120 is 120 and not octal 80, and 1:00 is text and not 60
+#   - nothing is read as a date
 
-
-class _SetTwice(Exception):
-    def __init__(self, key: str, line: int):
-        self.key, self.line = key, line
+_STR, _MERGE = "tag:yaml.org,2002:str", "tag:yaml.org,2002:merge"
+_STARTS_A_NUMBER = list("-+0123456789.")
+_NUMBERS = (
+    ("tag:yaml.org,2002:int", re.compile(r"^[-+]?(?:0|[1-9][0-9_]*)$")),
+    (
+        "tag:yaml.org,2002:float",
+        re.compile(
+            r"^(?:[-+]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][-+]?[0-9]+)?"
+            r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$"
+        ),
+    ),
+)
 
 
 class _Loader(yaml.SafeLoader):
-    """Safe loading, and a name given twice in one place is an error (YAML would keep the last)."""
+    yaml_implicit_resolvers = {}  # none of SafeLoader's: only the ones added below
 
 
-def _mapping(loader: _Loader, node: yaml.MappingNode, deep: bool = False):
-    seen: set[str] = set()
-    for key, _ in node.value:
-        if isinstance(key, yaml.ScalarNode) and key.tag != "tag:yaml.org,2002:merge":
-            if key.value in seen:
-                raise _SetTwice(key.value, key.start_mark.line + 1)
-            seen.add(key.value)
-    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+_Loader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF")
+)
+_Loader.add_implicit_resolver("tag:yaml.org,2002:null", re.compile(r"^(?:~|null|Null|NULL|)$"), ["~", "n", "N", ""])
+_Loader.add_implicit_resolver(_MERGE, re.compile(r"^<<$"), ["<"])
+for _tag, _form in _NUMBERS:
+    _Loader.add_implicit_resolver(_tag, _form, _STARTS_A_NUMBER)
 
 
-_Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
+class _Dumper(yaml.SafeDumper):
+    """Puts quotes round text that this reader, or a standard one, would take for something else."""
+
+
+for _tag, _form in _NUMBERS:
+    _Dumper.add_implicit_resolver(_tag, _form, _STARTS_A_NUMBER)
+
+
+def dump_yaml(data: dict, ascii_only: bool = True) -> str:
+    """Settings as YAML that `load_config` reads back to the same thing. With `ascii_only`
+    every other character is written as an escape, which any console encoding carries.
+    Without it, characters are written as they are whenever that reads back the same."""
+
+    def written(as_they_are: bool) -> str:
+        return yaml.dump(data, Dumper=_Dumper, sort_keys=False, allow_unicode=as_they_are)
+
+    if not ascii_only:
+        text = written(as_they_are=True)
+        # PyYAML writes U+0085, U+2028 and U+2029 as they are and reads them back as a space
+        # or a line feed, so what it wrote is read once here before it is trusted.
+        try:
+            if _read(text) == (data, []):
+                return text
+        except yaml.YAMLError:
+            pass
+    return written(as_they_are=False)
+
+
+def _look_over(node: yaml.Node, path: tuple, above: set[int], done: set[int], problems: list[Problem]) -> None:
+    """What is wrong with how the file is written, found before anything is built from it:
+    a name given twice (YAML would keep the last), a name that is not text, and a setting
+    that contains itself."""
+    children: list[tuple[tuple, yaml.Node]] = []
+    if isinstance(node, yaml.MappingNode):
+        names: set[str] = set()
+        for key, value in node.value:
+            line = key.start_mark.line + 1
+            if not isinstance(key, yaml.ScalarNode):
+                problems.append(
+                    Problem(".".join(path), f"a name on line {line} is a list or settings: a name must be text")
+                )
+            elif key.tag == _MERGE:
+                children.append((path, value))  # what is merged in sits at this same place
+            else:
+                here = (*path, key.value)
+                if key.tag != _STR:
+                    problems.append(
+                        Problem(
+                            ".".join(here),
+                            "a name must be text, and this reads as a number, true, false or nothing: put it in quotes",
+                        )
+                    )
+                if key.value in names:
+                    problems.append(Problem(".".join(here), f"is set twice (the second time on line {line})"))
+                names.add(key.value)
+                children.append((here, value))
+    elif isinstance(node, yaml.SequenceNode):
+        children = [((*path, str(index)), item) for index, item in enumerate(node.value)]
+    for here, child in children:
+        if id(child) in above:
+            problems.append(
+                Problem(".".join(here), "contains itself: an alias (*) here points at a setting it is inside")
+            )
+        elif id(child) not in done:
+            done.add(id(child))
+            _look_over(child, here, above | {id(child)}, done, problems)
+
+
+def _read(text: str) -> tuple[Any, list[Problem]]:
+    """The settings in `text`, or what is wrong with how they are written."""
+    loader = _Loader(text)
+    try:
+        node = loader.get_single_node()
+        if node is None:
+            return None, []
+        problems: list[Problem] = []
+        _look_over(node, (), {id(node)}, {id(node)}, problems)
+        return (None, problems) if problems else (loader.construct_document(node), [])
+    finally:
+        loader.dispose()
 
 
 def load_config(path: str | Path) -> Config:
     """Read and check one configuration file."""
     path = Path(path)
 
-    def refuse(message: str, field: str = "") -> ConfigError:
-        return ConfigError(path, [Problem(field, message)])
+    def refuse(message: str) -> ConfigError:
+        return ConfigError(path, [Problem("", message)])
 
     try:
         raw = path.read_bytes()
@@ -312,23 +421,41 @@ def load_config(path: str | Path) -> Config:
     except OSError as error:
         raise refuse(f"the file cannot be read ({error.strerror or type(error).__name__})") from None
     try:
-        text = raw.decode("utf-8")  # a byte-order mark, which Windows editors write, is skipped by the YAML reader
+        # Windows PowerShell's `>` writes UTF-16 with a byte-order mark. The mark that Windows
+        # editors put on a UTF-8 file is skipped by the YAML reader.
+        text = raw.decode("utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8")
     except UnicodeDecodeError:
         raise refuse("the file is not UTF-8 text: save it as UTF-8") from None
     try:
-        data = yaml.load(text, Loader=_Loader)  # noqa: S506 - _Loader is a SafeLoader
-    except _SetTwice as twice:
-        raise refuse(f"is set twice (the second time on line {twice.line})", twice.key) from None
+        data, problems = _read(text)
     except yaml.YAMLError as error:
-        raise refuse(_yaml_message(error)) from None
+        raise refuse(_yaml_message(error, text)) from None
+    except RecursionError:
+        raise refuse("the file is not valid YAML: it is nested too deeply") from None
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        # What PyYAML lets out for a tag on text it does not fit (`!!int abc`) and for a
+        # whole number thousands of digits long.
+        raise refuse(
+            "the file is not valid YAML: a value is not what its tag says it is, or a number is too long to read"
+        ) from None
+    if problems:
+        raise ConfigError(path, problems)
     if data is None:
         raise refuse("the file is empty")
     if not isinstance(data, dict):
-        raise refuse(f"the file must hold settings (name: value), not a {type(data).__name__}")
+        raise refuse(f"the file must hold settings (name: value), not {_written(data)}")
     return parse_config(data, folder=path.parent, source=path)
 
 
-def _yaml_message(error: yaml.YAMLError) -> str:
+def _yaml_message(error: yaml.YAMLError, text: str) -> str:
+    if isinstance(error, yaml.reader.ReaderError):
+        line = text.count("\n", 0, error.position) + 1
+        what = f"U+{error.character:04X}" if isinstance(error.character, int) else "not text"
+        hint = ": a file saved as UTF-16 looks like this, so save it as UTF-8" if error.character == 0 else ""
+        return (
+            f"the file is not valid YAML: line {line} has a character that text cannot hold "
+            f"({what}, at position {error.position} of the file){hint}"
+        )
     mark, context = getattr(error, "problem_mark", None), getattr(error, "context_mark", None)
     said = getattr(error, "problem", None) or "it cannot be read"
     where = f"line {mark.line + 1}: " if mark is not None else ""
@@ -338,7 +465,10 @@ def _yaml_message(error: yaml.YAMLError) -> str:
 
 def parse_config(data: dict, folder: Path | None = None, source: Path | None = None) -> Config:
     """Check settings already read. `folder` is what relative paths in them start from;
-    without it, files they name are not looked for."""
+    without it, files they name are not looked for.
+
+    Every wrong setting is reported together. The rules that hold across settings are
+    checked after that, once each setting is right on its own."""
     try:
         config = Config.model_validate(data)
     except ValidationError as error:
@@ -368,14 +498,15 @@ def _across_settings(config: Config, folder: Path | None) -> list[Problem]:
                 problems.append(
                     Problem(f"{where}.target", "own code runs on local, docker, aws, azure or gcp, not on milli")
                 )
-            if folder is not None and not (folder / slot.code).is_file():
-                problems.append(Problem(f"{where}.code", f"file not found: {folder / slot.code}"))
+            wrong = _own_code(folder, slot.code) if folder is not None else None
+            if wrong:
+                problems.append(Problem(f"{where}.code", wrong))
     for name, agent in config.agents.items():
         if agent.model is None and name not in slots:
             problems.append(
                 Problem(f"agents.{name}.model", "is required: nothing trains this agent, so it needs a model to run")
             )
-    paid = sorted({config.target_of(name) for name in slots if name in config.agents} & PAID_TARGETS)
+    paid = sorted({config.target_of(name) for name in slots} & PAID_TARGETS)
     if paid and optimize.budget is None:
         problems.append(
             Problem(
@@ -383,6 +514,29 @@ def _across_settings(config: Config, folder: Path | None) -> list[Problem]:
             )
         )
     return problems
+
+
+def _own_code(folder: Path, code: str) -> str | None:
+    """Why the file that `code` names cannot be used, or None. Each part of the name must be
+    the one on disk capital for capital: macOS and Windows find a file under either spelling,
+    and a job on Linux does not."""
+    parts = PurePosixPath(code).parts
+    here = folder
+    try:
+        for part in parts:
+            on_disk = {unicodedata.normalize("NFC", entry.name) for entry in here.iterdir()}
+            wanted = unicodedata.normalize("NFC", part)
+            if wanted not in on_disk:
+                spelt = sorted(name for name in on_disk if name.casefold() == wanted.casefold())
+                if spelt:
+                    return f"is named {spelt[0]!r} on disk: write it with the same capitals"
+                return f"file not found: {folder.joinpath(*parts)}"
+            here = here / part
+        if not here.is_file():
+            return f"is not a file: {here}"
+    except OSError as error:
+        return f"cannot be looked up ({error.strerror or type(error).__name__}): {here}"
+    return None
 
 
 # ------------------------------------------------- wording of a refused setting
@@ -396,6 +550,8 @@ _SECTIONS = {
     ("optimize", "budget"): Budget,
     ("optimize", "release"): Release,
 }
+_WANTS_SETTINGS = frozenset({"model_type", "dict_type", "model_attributes_type"})
+_WANTS_A_NUMBER = frozenset({"int_parsing", "int_type", "float_parsing", "float_type"})
 
 
 def _settings_at(parent: tuple) -> list[str]:
@@ -414,6 +570,23 @@ def _settings_at(parent: tuple) -> list[str]:
         elif len(rest) == 2 and rest[0] == "reward":
             model = Reward
     return list(model.model_fields) if model else []
+
+
+def _written(value: Any) -> str:
+    """What a value of the wrong kind is, in the words of someone reading the file."""
+    if value is None:
+        return "nothing"
+    if isinstance(value, bool):
+        return "true or false"
+    if isinstance(value, int | float):
+        return "a number"
+    if isinstance(value, str):
+        return f"the text {value!r}"
+    if isinstance(value, list | tuple):
+        return "a list"
+    if isinstance(value, dict):
+        return "settings (name: value)"
+    return f"a {type(value).__name__}"
 
 
 def _problem(error: dict) -> Problem:
@@ -440,6 +613,29 @@ def _problem(error: dict) -> Problem:
         message = f"must be {ctx.get('expected')}, not {given!r}"
     elif kind == "string_pattern_mismatch" and loc[:1] == ("agents",):
         message = "an agent's name is lower-case letters, digits and _, starts with a letter, at most 32 long"
+    elif kind in _WANTS_SETTINGS:
+        message = "must hold settings (name: value), "
+        message += "and nothing is written under it" if given is None else f"not {_written(given)}"
+        if isinstance(given, str) and len(loc) > 1 and loc[-2] == "reward":
+            message += f": write {{fn: {given}}}"
+    elif kind == "string_type" and given is None:
+        message = "must be text, and nothing is written"
+    elif kind == "string_type" and isinstance(given, bool | int | float):
+        message = f"must be text, and this reads as {_written(given)}: put it in quotes"
+    elif kind == "string_type":
+        message = f"must be text, not {_written(given)}"
+    elif kind == "string_too_short":
+        message = "is empty"
+    elif kind == "int_from_float":
+        message = "must be a whole number"
+    elif kind in _WANTS_A_NUMBER:
+        message = f"must be a {'whole ' if kind.startswith('int') else ''}number, not {_written(given)}"
+    elif kind in ("bool_parsing", "bool_type"):
+        message = f"must be true or false, not {_written(given)}"
+    elif kind == "list_type":
+        message = f"must be a list, not {_written(given)}"
+    elif kind == "too_short":
+        message = f"needs at least {ctx.get('min_length')} of them, and has {ctx.get('actual_length')}"
     else:
         message = error["msg"].removeprefix("Value error, ").replace("Input should be", "must be")
         message = message[:1].lower() + message[1:]

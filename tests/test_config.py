@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import copy
+import random
 
 import pytest
 import yaml
 
 from milli_agents.cli import write_sample
-from milli_agents.config import ConfigError, load_config, seconds
+from milli_agents.config import ConfigError, dump_yaml, load_config, seconds
 
 pytestmark = pytest.mark.portability
 
@@ -156,6 +157,8 @@ WRONG = [
     ("agents.news", {}, "agents.news.model", "needs a model"),
     ("optimize.target", "moon", "optimize.target", "milli"),
     ("optimize.rounds.max", 0, "optimize.rounds.max", ""),
+    ("optimize.rounds.max", True, "optimize.rounds.max", "not true or false"),
+    ("optimize.rounds.max", 1.5, "optimize.rounds.max", "whole number"),
     ("optimize.rounds.then_every", "weekly", "optimize.rounds.then_every", "7d"),
     ("optimize.rounds.then_every", "0d", "optimize.rounds.then_every", "7d"),
     ("optimize.one_slot_per_round", "maybe", "optimize.one_slot_per_round", ""),
@@ -279,7 +282,7 @@ def test_own_code_does_not_run_on_milli(tmp_path):
     assert "not on milli" in refused(tmp_path, data)["optimize.slots.sizing.target"]
 
 
-def test_every_problem_is_reported_not_only_the_first(tmp_path):
+def test_every_wrong_setting_is_reported_not_only_the_first(tmp_path):
     data = put(put(put(base(), "mode", "papr"), "optimize.rounds.max", 0), "optimize.slots.trader.env.fees_bps", -1)
     assert {"mode", "optimize.rounds.max", "optimize.slots.trader.env.fees_bps"} <= set(refused(tmp_path, data))
 
@@ -334,3 +337,245 @@ def test_a_number_written_without_a_dot_is_read_as_a_number(tmp_path):
     file = tmp_path / "c.yaml"
     file.write_text(text, encoding="utf-8")
     assert load_config(file).optimize.slots["trader"].params.learning_rate == 1e-4
+
+
+# ------------------------------------------- what the independent review found
+
+START = "purpose: research\nagents:\n  trader: {model: m}\n"
+LEARNS = START + "optimize:\n  budget: {per_round_usd: 15, total_usd: 120}\n  slots:\n    trader:\n"
+
+
+def text_problems(tmp_path, text: str | bytes) -> dict[str, str]:
+    file = tmp_path / "c.yaml"
+    file.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    with pytest.raises(ConfigError) as caught:
+        load_config(file)
+    return {p.field: p.message for p in caught.value.problems}
+
+
+def text_loads(tmp_path, text: str | bytes):
+    file = tmp_path / "c.yaml"
+    file.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    return load_config(file)
+
+
+@pytest.mark.parametrize(
+    ("code", "says"),
+    [
+        ("/root/policy.py", "root of a disk"),
+        ("C:/Users/me/policy.py", "root of a disk"),
+        ("C:policy.py", "root of a disk"),
+        (".\\my_rl\\policy.py", "between folders"),
+        ("../policy.py", "inside"),
+        ("my_rl/../../policy.py", "inside"),
+    ],
+)
+def test_own_code_is_named_by_a_path_that_means_the_same_on_every_system(tmp_path, code, says):
+    assert says in refused(tmp_path, custom(code=code))["optimize.slots.sizing.code"]
+
+
+def test_own_code_with_a_name_no_system_can_look_up_is_refused_not_a_crash(tmp_path):
+    assert "optimize.slots.sizing.code" in refused(tmp_path, custom(code="./" + "x" * 300 + ".py"))
+
+
+def test_own_code_under_something_that_is_not_a_folder_is_refused_not_a_crash(tmp_path):
+    (tmp_path / "my_rl").write_text("a file, not a folder", encoding="utf-8")
+    assert "cannot be looked up" in refused(tmp_path, custom())["optimize.slots.sizing.code"]
+
+
+def test_own_code_that_is_a_folder_is_refused(tmp_path):
+    (tmp_path / "my_rl" / "policy.py").mkdir(parents=True)
+    assert "not a file" in refused(tmp_path, custom())["optimize.slots.sizing.code"]
+
+
+def test_own_code_must_be_named_with_its_exact_capitals(tmp_path):
+    # macOS and Windows would find it under either spelling; a Linux job would not.
+    (tmp_path / "my_rl").mkdir()
+    (tmp_path / "my_rl" / "policy.py").write_text("", encoding="utf-8")
+    assert "capitals" in refused(tmp_path, custom(code="./My_RL/Policy.py"))["optimize.slots.sizing.code"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "purpose: !!int abc\n",
+        "purpose: !!timestamp abc\n",
+        "purpose: x\nbig: " + "9" * 5000 + "\n",
+        "purpose: " + "[" * 3000 + "\n",
+        "purpose: a\n---\npurpose: b\n",
+    ],
+    ids=["int-tag", "timestamp-tag", "5000-digits", "3000-brackets", "two-documents"],
+)
+def test_text_the_yaml_reader_cannot_build_is_refused_not_a_crash(tmp_path, text):
+    assert "not valid YAML" in text_refused(tmp_path, text)
+
+
+def test_a_setting_that_contains_itself_is_refused(tmp_path):
+    assert "itself" in text_problems(tmp_path, "purpose: x\nagents: &a {t: *a}\n")["agents.t"]
+
+
+def test_words_that_yaml_once_read_as_true_and_false_are_text(tmp_path):
+    cfg = text_loads(
+        tmp_path,
+        "purpose: 2026-02-30\nagents:\n  on: {model: m}\n  no: {model: m}\noptimize:\n  target: local\n"
+        "  slots:\n    on: {answers: [yes, no, off], reward: [{fn: pnl_net}]}\n",
+    )
+    assert cfg.purpose == "2026-02-30"  # and what looks like a date is text
+    assert sorted(cfg.agents) == ["no", "on"]
+    assert cfg.optimize.slots["on"].answers == ["yes", "no", "off"]
+
+
+def test_a_leading_zero_is_not_octal(tmp_path):
+    cfg = text_loads(
+        tmp_path,
+        LEARNS.replace("15", "08").replace("120", "0120") + "      answers: [a, b]\n      reward: [{fn: pnl_net}]\n",
+    )
+    assert (cfg.optimize.budget.per_round_usd, cfg.optimize.budget.total_usd) == (8.0, 120.0)
+
+
+def test_a_colon_does_not_make_a_number(tmp_path):
+    text = (
+        LEARNS.replace("per_round_usd: 15", "per_round_usd: 1:00")
+        + "      answers: [a, b]\n      reward: [{fn: pnl_net}]\n"
+    )
+    assert text_problems(tmp_path, text)["optimize.budget.per_round_usd"] == "must be a number, not the text '1:00'"
+
+
+@pytest.mark.parametrize(
+    ("written", "value"),
+    [("1e6", 1_000_000), ("1E6", 1_000_000), ("2e+2", 200), ("1_000_000", 1_000_000), ("2.5e2", 250)],
+)
+def test_a_whole_number_may_be_written_with_an_exponent_or_underscores(tmp_path, written, value):
+    text = LEARNS + f"      algo: ppo\n      reward: [{{fn: pnl_net}}]\n      params: {{total_timesteps: {written}}}\n"
+    assert text_loads(tmp_path, text).optimize.slots["trader"].params.total_timesteps == value
+
+
+def test_answers_that_are_numbers_must_be_quoted(tmp_path):
+    text = LEARNS + "      answers: [-1, 0, 1]\n      reward: [{fn: pnl_net}]\n"
+    assert "quotes" in text_problems(tmp_path, text)["optimize.slots.trader.answers.0"]
+
+
+@pytest.mark.parametrize(
+    ("text", "field"),
+    [
+        (START + "1: x\n", "1"),
+        ("purpose: x\nagents:\n  true: {model: m}\n", "agents.true"),
+        ("purpose: x\nagents:\n  ~: {model: m}\n", "agents.~"),
+    ],
+)
+def test_a_name_that_is_not_text_is_refused_as_it_was_written(tmp_path, text, field):
+    assert "quotes" in text_problems(tmp_path, text)[field]
+
+
+@pytest.mark.parametrize(
+    ("text", "field"),
+    [
+        ("purpose: x\nagents:\n  sizing:\n", "agents.sizing"),
+        ("purpose: x\nagents:\n  trader: milli/mdl_trader\n", "agents.trader"),
+        (START + "optimize:\n  budget: 120\n", "optimize.budget"),
+        (LEARNS + "      answers: [a, b]\n      reward: [pnl_net]\n", "optimize.slots.trader.reward.0"),
+        (START + "optimize:\n  target: local\n  slots:\n    trader:\n", "optimize.slots.trader"),
+    ],
+    ids=["agent-empty", "agent-text", "budget-number", "reward-name", "slot-empty"],
+)
+def test_a_value_where_settings_belong_says_so(tmp_path, text, field):
+    assert "name: value" in text_problems(tmp_path, text)[field]
+
+
+def test_no_agents_says_one_is_needed(tmp_path):
+    assert text_problems(tmp_path, "purpose: x\nagents: {}\n")["agents"] == "needs at least 1 of them, and has 0"
+
+
+def test_a_list_used_as_a_name_is_refused(tmp_path):
+    assert "name must be text" in text_problems(tmp_path, "purpose: x\nagents:\n  [a, b]: {model: m}\n")["agents"]
+
+
+def test_what_is_merged_in_may_be_set_again(tmp_path):
+    text = "base: &b {model: m}\npurpose: x\nagents:\n  trader: {<<: *b, model: n}\n"
+    assert "unknown setting" in text_problems(tmp_path, text)["base"]  # and nothing about `model` twice
+    assert text_loads(tmp_path, text.replace("base: &b {model: m}\n", "").replace("<<: *b, ", "")).agents
+
+
+def test_a_setting_given_twice_is_named_with_its_whole_path(tmp_path):
+    said = text_problems(tmp_path, "purpose: a\nagents:\n  a:\n    model: m\n    model: n\n")
+    assert "line 5" in said["agents.a.model"]
+
+
+def test_a_file_saved_as_utf16_loads(tmp_path):
+    # What Windows PowerShell writes with `>`, and Notepad as "Unicode".
+    assert text_loads(tmp_path, START.encode("utf-16")).agents["trader"].model == "m"
+
+
+def test_a_character_text_cannot_hold_is_refused_with_its_position(tmp_path):
+    assert "position 10" in text_refused(tmp_path, "purpose: a\x00b\nagents: {t: {model: m}}\n")
+
+
+def test_a_folder_given_as_the_file_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match="cannot be read"):
+        load_config(tmp_path)
+
+
+def test_a_slot_that_writes_text_starts_from_a_model_too(tmp_path):
+    data = base()
+    data["agents"]["analyst"] = {}
+    data["optimize"]["slots"]["analyst"] = {"algo": "grpo", "reward": [{"fn": "outcome_match"}]}
+    assert "starts from a model" in refused(tmp_path, data)["agents.analyst.model"]
+
+
+def test_own_code_may_name_rewards_and_they_are_checked(tmp_path):
+    (tmp_path / "my_rl").mkdir()
+    (tmp_path / "my_rl" / "policy.py").write_text("", encoding="utf-8")
+    cfg = load_config(save(tmp_path, custom(reward=[{"fn": "pnl_net", "weight": 2}])))
+    assert cfg.optimize.slots["sizing"].reward[0].weight == 2.0
+    assert "optimize.slots.sizing.reward.0.fn" in refused(tmp_path, custom(reward=[{"fn": "front_run"}]))
+
+
+def test_a_slot_naming_no_agent_does_not_hide_the_missing_budget(tmp_path):
+    data = put(base(), "optimize.budget", DROP)
+    data["optimize"]["slots"] = {"tradr": {"answers": ["a", "b"], "reward": [{"fn": "pnl_net"}]}}
+    assert {"optimize.slots.tradr", "optimize.budget"} <= set(refused(tmp_path, data))
+
+
+def test_text_that_looks_like_something_else_survives_being_written_out(tmp_path):
+    answers = ["yes", "no", "1e6", "0120", "true", "null", "~", "1:00", "2026-02-30", "", " x", "long"]
+    answers.remove("")  # an empty answer is refused; the rest are legal and awkward
+    data = put(put(base(), "optimize.slots.trader.answers", answers), "purpose", "007")
+    file = tmp_path / "c.yaml"
+    file.write_text(dump_yaml(data, ascii_only=False), encoding="utf-8")
+    first = load_config(file)
+    assert first.purpose == "007"
+    assert first.optimize.slots["trader"].answers == [a.strip() for a in answers]
+    file.write_text(dump_yaml(first.to_dict(), ascii_only=True), encoding="utf-8")
+    assert load_config(file) == first
+
+
+def test_a_name_with_nothing_after_it_holds_nothing(tmp_path):
+    assert text_loads(tmp_path, START + "optimize:\n").optimize is None
+
+
+PIECES = [
+    *"0179eExob_.-+: ~#'\"\\\n\t&*!%@`[]{},|>?=a",
+    *("yes", "no", "on", "off", "true", "False", "null", "inf", "nan", "<<", "---"),
+    *("\u00e9", "\u4ea4", "\U0001f600", "\u2028", "\ufeff", "\x85"),
+]
+
+
+LINE_MARKS = ("\x85", "\u2028")  # PyYAML writes these as they are and reads them back as something else
+
+
+@pytest.mark.parametrize("ascii_only", [True, False])
+@pytest.mark.parametrize("line_marks", [True, False])
+def test_any_text_survives_being_written_out_and_read_back(tmp_path, ascii_only, line_marks):
+    """Own code's parameters are passed on as they are, so they carry any text there is."""
+    rng = random.Random(20261210)
+    pieces = [piece for piece in PIECES if line_marks or piece not in LINE_MARKS]
+    texts = sorted({"".join(rng.choice(pieces) for _ in range(rng.randint(1, 6))) for _ in range(3000)})
+    params = {"values": texts, "names": {text: index for index, text in enumerate(texts)}}
+    (tmp_path / "my_rl").mkdir()
+    (tmp_path / "my_rl" / "policy.py").write_text("", encoding="utf-8")
+    written = dump_yaml(custom(params=params), ascii_only=ascii_only)
+    # As they are only where that is safe: with a line mark in the text it falls back to escapes.
+    assert written.isascii() == (ascii_only or line_marks)
+    file = tmp_path / "c.yaml"
+    file.write_bytes(written.encode("utf-8"))
+    assert load_config(file).optimize.slots["sizing"].params == params
