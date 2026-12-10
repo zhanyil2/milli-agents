@@ -46,7 +46,7 @@ One YAML file. `milli-agents init` writes a commented sample, and `milli-agents 
 How the file is read, where it differs from what some YAML readers do:
 
 - Only `true` and `false` are true and false. `yes`, `no`, `on` and `off` are text, so they can be answers or names.
-- A number is decimal: `0120` is 120, not octal, and `1:00` is not a number. `1e6` and `1_000_000` are numbers.
+- A number is decimal: `0120` is the whole number 120, not octal, and `1:00` is not a number. `1e6` and `1_000_000` are numbers.
 - Nothing is read as a date.
 - Text that reads as a number, or as true or false, needs quotes where text is expected: `answers: ["1", "0", "-1"]`.
 - The file is UTF-8. UTF-16 with a byte-order mark, which Windows PowerShell writes with `>`, is read too.
@@ -58,7 +58,7 @@ A slot under `optimize.slots` names an agent and says how its model learns:
 | `all_answers` | A language model whose answer is one of a few fixed choices, listed in `answers`. The default when `answers` is given. | `lora_r`, `lora_alpha`, `learning_rate`, `steps`, `states_per_step` |
 | `grpo` | A language model that writes text. | `lora_r`, `lora_alpha`, `learning_rate`, `steps`, `prompts_per_step`, `num_generations`, `max_completion_length` |
 | `ppo`, `sac` | A policy over numbers, such as position sizing. | `learning_rate`, `total_timesteps`, `net_arch` |
-| `custom` | Your own RL code, named in `code` by a path from the configuration's folder, written with `/` and with the capitals the file has on disk. It runs on `local`, `docker` or your own cloud, not on Milli. | Passed to your code as they are |
+| `custom` | Your own RL code, named in `code` by a path from the configuration's folder, written with `/` and with the capitals the file has on disk. It runs on `local`, `docker` or your own cloud, not on Milli. | Passed to your code as they are. They are plain data: text, finite numbers, true or false, lists and nested settings. A name is always text, so a number used as a name needs quotes: `{"0": 1.0}` |
 
 Rules that hold across settings:
 

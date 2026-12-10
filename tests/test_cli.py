@@ -143,6 +143,16 @@ def test_show_on_a_screen_is_the_configuration_and_as_written_when_the_screen_ca
     assert (PURPOSE.encode("utf-8") in raw.getvalue()) == (encoding == "utf-8")
 
 
+def test_show_on_a_screen_that_is_not_utf8_prints_what_it_can_show_as_written(tmp_path, monkeypatch):
+    file = tmp_path / "c.yaml"
+    file.write_text('purpose: "caf\u00e9"\nagents:\n  trader: {model: m}\n', encoding="utf-8")
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", Screen(raw, encoding="cp1252"))
+    assert main(["show", str(file)]) == 0
+    sys.stdout.flush()
+    assert "purpose: caf\u00e9".encode("cp1252") in raw.getvalue()
+
+
 def test_a_path_the_console_cannot_show_is_escaped_not_a_crash(tmp_path, monkeypatch):
     folder = tmp_path / "caf\u00e9"
     folder.mkdir()
@@ -171,15 +181,30 @@ def test_init_into_a_place_that_cannot_be_a_folder_is_refused_not_a_crash(tmp_pa
 def test_init_that_fails_half_way_takes_back_what_it_wrote(tmp_path, monkeypatch, capsys):
     real = pathlib.Path.write_text
 
-    def fails_on_the_second_file(self, *args, **kwargs):
+    def fails_half_way_through_the_second_file(self, *args, **kwargs):
         if self.name == "policy.py":
+            real(self, "half of it", encoding="utf-8")
             raise OSError(28, "No space left on device")
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(pathlib.Path, "write_text", fails_on_the_second_file)
+    monkeypatch.setattr(pathlib.Path, "write_text", fails_half_way_through_the_second_file)
     assert main(["init", str(tmp_path / "new")]) == 2
     assert "No space left" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
+
+
+def test_init_counts_a_link_that_leads_nowhere_as_already_there(tmp_path, capsys):
+    outside, system = tmp_path / "outside", tmp_path / "system"
+    outside.mkdir()
+    system.mkdir()
+    try:
+        (system / "milli-agents.yaml").symlink_to(outside / "real.yaml")
+    except (OSError, NotImplementedError):
+        pytest.skip("this system does not let the test make a link")
+    assert main(["init", str(system)]) == 2
+    assert "already exists" in capsys.readouterr().err
+    assert list(outside.iterdir()) == []  # nothing was written through the link
+    assert [p.name for p in system.iterdir()] == ["milli-agents.yaml"] and (system / "milli-agents.yaml").is_symlink()
 
 
 def test_init_writes_the_same_line_endings_on_every_system(sample):

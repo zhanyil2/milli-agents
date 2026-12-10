@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -77,6 +78,39 @@ def _agent_name(value: str) -> str:
     if value in _WINDOWS_DEVICES:
         raise ValueError("is a device name on Windows: choose another name")
     return value
+
+
+class _At(ValueError):
+    """A problem with something inside a setting. `path` leads to it from that setting."""
+
+    def __init__(self, path: tuple[str, ...], message: str):
+        super().__init__(message)
+        self.path, self.message = path, message
+
+
+_DEEPEST = 32  # levels of lists and settings inside own code's parameters
+
+
+def _plain(value: Any, path: tuple[str, ...] = ()) -> None:
+    """Raise unless `value` is data that a file, JSON and `show` all carry unchanged."""
+    if value is None or isinstance(value, str | bool | int):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _At(path, "must be a finite number")
+        return
+    if len(path) >= _DEEPEST:
+        raise _At(path, f"is nested more than {_DEEPEST} deep")
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _plain(item, (*path, str(index)))
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            if not isinstance(name, str):
+                raise _At(path, f"the name {name!r} in it must be text")
+            _plain(item, (*path, name))
+    else:
+        raise _At(path, f"must be text, a number, true or false, a list or settings, not {type(value).__name__}")
 
 
 Duration = Annotated[str, AfterValidator(_duration)]
@@ -180,7 +214,7 @@ class Sac(_BuiltIn):
 
 
 class Custom(_Slot):
-    """The user's own RL code. Its parameters are passed on as they are."""
+    """The user's own RL code. Its parameters are passed on as they are: plain data, with text for names."""
 
     algo: Literal["custom"]
     code: Text
@@ -199,6 +233,12 @@ class Custom(_Slot):
         if ".." in PurePosixPath(code).parts:
             raise ValueError("must stay inside the configuration's folder: no ..")
         return code
+
+    @field_validator("params")
+    @classmethod
+    def _plain_data(cls, params: dict[str, Any]) -> dict[str, Any]:
+        _plain(params)
+        return params
 
 
 Slot = Annotated[AllAnswers | Grpo | Ppo | Sac | Custom, Field(discriminator="algo")]
@@ -301,7 +341,7 @@ class ConfigError(Exception):
 _STR, _MERGE = "tag:yaml.org,2002:str", "tag:yaml.org,2002:merge"
 _STARTS_A_NUMBER = list("-+0123456789.")
 _NUMBERS = (
-    ("tag:yaml.org,2002:int", re.compile(r"^[-+]?(?:0|[1-9][0-9_]*)$")),
+    ("tag:yaml.org,2002:int", re.compile(r"^[-+]?[0-9][0-9_]*$")),
     (
         "tag:yaml.org,2002:float",
         re.compile(
@@ -323,6 +363,14 @@ _Loader.add_implicit_resolver("tag:yaml.org,2002:null", re.compile(r"^(?:~|null|
 _Loader.add_implicit_resolver(_MERGE, re.compile(r"^<<$"), ["<"])
 for _tag, _form in _NUMBERS:
     _Loader.add_implicit_resolver(_tag, _form, _STARTS_A_NUMBER)
+
+
+def _whole(loader: _Loader, node: yaml.ScalarNode) -> int:
+    """Decimal whatever its zeros. PyYAML's own reads a leading 0 as octal."""
+    return int(loader.construct_scalar(node).replace("_", ""))
+
+
+_Loader.add_constructor("tag:yaml.org,2002:int", _whole)
 
 
 class _Dumper(yaml.SafeDumper):
@@ -432,9 +480,9 @@ def load_config(path: str | Path) -> Config:
         raise refuse(_yaml_message(error, text)) from None
     except RecursionError:
         raise refuse("the file is not valid YAML: it is nested too deeply") from None
-    except (ValueError, TypeError, AttributeError, OverflowError):
-        # What PyYAML lets out for a tag on text it does not fit (`!!int abc`) and for a
-        # whole number thousands of digits long.
+    except (ValueError, TypeError, AttributeError, LookupError, ArithmeticError):
+        # What PyYAML lets out for a tag on text it does not fit (`!!int abc`, `!!bool maybe`)
+        # and for a whole number thousands of digits long.
         raise refuse(
             "the file is not valid YAML: a value is not what its tag says it is, or a number is too long to read"
         ) from None
@@ -518,16 +566,21 @@ def _across_settings(config: Config, folder: Path | None) -> list[Problem]:
 
 def _own_code(folder: Path, code: str) -> str | None:
     """Why the file that `code` names cannot be used, or None. Each part of the name must be
-    the one on disk capital for capital: macOS and Windows find a file under either spelling,
-    and a job on Linux does not."""
+    the one on disk, capital for capital and code point for code point: macOS and Windows
+    find a file under other spellings too, and a job on Linux does not."""
     parts = PurePosixPath(code).parts
     here = folder
     try:
         for part in parts:
-            on_disk = {unicodedata.normalize("NFC", entry.name) for entry in here.iterdir()}
-            wanted = unicodedata.normalize("NFC", part)
-            if wanted not in on_disk:
-                spelt = sorted(name for name in on_disk if name.casefold() == wanted.casefold())
+            on_disk = [entry.name for entry in here.iterdir()]
+            if part not in on_disk:
+                composed = unicodedata.normalize("NFC", part)
+                if any(unicodedata.normalize("NFC", name) == composed for name in on_disk):
+                    return (
+                        f"{part!r} is spelt on disk with other code points for the same letters: "
+                        "copy the name from the file, or use plain letters"
+                    )
+                spelt = sorted(name for name in on_disk if name.casefold() == part.casefold())
                 if spelt:
                     return f"is named {spelt[0]!r} on disk: write it with the same capitals"
                 return f"file not found: {folder.joinpath(*parts)}"
@@ -596,7 +649,10 @@ def _problem(error: dict) -> Problem:
     in_slot = len(loc) > 3 and loc[:2] == ("optimize", "slots") and loc[3] in ALGOS
     parts = [str(part) for part in (loc[:3] + loc[4:] if in_slot else loc)]
 
-    if kind == "union_tag_not_found":
+    if kind == "value_error" and isinstance(ctx.get("error"), _At):
+        parts.extend(ctx["error"].path)
+        message = ctx["error"].message
+    elif kind == "union_tag_not_found":
         parts.append("algo")
         message = "is required: all_answers (or list the answers), grpo, ppo, sac or custom"
     elif kind == "union_tag_invalid":
@@ -628,6 +684,8 @@ def _problem(error: dict) -> Problem:
         message = "is empty"
     elif kind == "int_from_float":
         message = "must be a whole number"
+    elif kind == "int_parsing_size" or (kind in _WANTS_A_NUMBER and isinstance(given, int | float)):
+        message = "is too large a number"  # the only way a number is not taken as one
     elif kind in _WANTS_A_NUMBER:
         message = f"must be a {'whole ' if kind.startswith('int') else ''}number, not {_written(given)}"
     elif kind in ("bool_parsing", "bool_type"):
