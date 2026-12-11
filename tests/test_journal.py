@@ -777,3 +777,30 @@ def test_two_programs_that_record_the_same_decision_at_once_both_keep_it(tmp_pat
         assert journal.record(decided()) is False
         assert journal.counts()["decisions"] == 1
     assert another_recorded_it
+
+
+def test_recording_what_the_journal_holds_does_not_wait_for_another_program_that_is_writing(tmp_path):
+    path = tmp_path / "j.sqlite"
+    with Journal(path, wait=0.05) as journal:
+        journal.record(decided())
+        another = sqlite3.connect(path, isolation_level=None)
+        another.execute("BEGIN IMMEDIATE")
+        try:
+            assert journal.record(decided()) is False
+        finally:
+            another.execute("ROLLBACK")
+            another.close()
+
+
+def test_a_journal_that_another_program_holds_locked_is_not_called_something_else(tmp_path):
+    path = tmp_path / "j.sqlite"
+    Journal(path).close()
+    another = sqlite3.connect(path, isolation_level=None)
+    another.execute("BEGIN EXCLUSIVE")
+    try:
+        with pytest.raises(JournalError, match="cannot be opened") as refused:
+            Journal(path, wait=0.05)
+        assert str(path) in str(refused.value) and "not a milli-agents journal" not in str(refused.value)
+    finally:
+        another.execute("ROLLBACK")
+        another.close()

@@ -98,8 +98,6 @@ class Events(_Settings):
 
     @model_validator(mode="after")
     def _is_a_rule(self) -> Events:
-        if not self.sources and self.move is None:
-            raise ValueError("needs sources or a move: nothing else confirms an event")
         try:
             self.rule()
         except Refused as refused:
@@ -241,7 +239,7 @@ def _refuse_strays(folder) -> None:
         return  # not a folder that can be listed: the day.yaml that is not found says so
     for name in names:
         low = name.casefold()
-        if name in _FILES or not (low in _FILES or low.endswith(_LOOKS_LIKE_DATA)):
+        if name in _FILES or not low.endswith(_LOOKS_LIKE_DATA):  # every one of _FILES ends so
             continue
         meant = [low] if low in _FILES else difflib.get_close_matches(low, _FILES, n=1, cutoff=0.75)
         advice = f"did you mean {meant[0]}?" if meant else f"those are {', '.join(_FILES)}. Move it out of the folder"
