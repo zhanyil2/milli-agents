@@ -1,0 +1,13 @@
+{"agent": "sentiment", "asset": "BTC-USD", "at": "2026-01-05T04:00:00Z", "end": "2026-01-05T04:00:00Z", "name": "sentiment", "start": "2026-01-05T00:00:00Z", "value": "positive"}
+{"agent": "sentiment", "asset": "ETH-USD", "at": "2026-01-05T04:00:00Z", "end": "2026-01-05T04:00:00Z", "name": "sentiment", "start": "2026-01-05T00:00:00Z", "value": "neutral"}
+{"agent": "sentiment", "asset": "BTC-USD", "at": "2026-01-05T08:00:00Z", "end": "2026-01-05T08:00:00Z", "name": "sentiment", "start": "2026-01-05T04:00:00Z", "value": "negative"}
+{"agent": "sentiment", "asset": "ETH-USD", "at": "2026-01-05T08:00:00Z", "end": "2026-01-05T08:00:00Z", "name": "sentiment", "start": "2026-01-05T04:00:00Z", "value": "positive"}
+{"agent": "sentiment", "asset": "BTC-USD", "at": "2026-01-05T12:00:00Z", "end": "2026-01-05T12:00:00Z", "name": "sentiment", "start": "2026-01-05T08:00:00Z", "value": "positive"}
+{"agent": "sentiment", "asset": "ETH-USD", "at": "2026-01-05T12:00:00Z", "end": "2026-01-05T12:00:00Z", "name": "sentiment", "start": "2026-01-05T08:00:00Z", "value": "negative"}
+{"agent": "sentiment", "asset": "BTC-USD", "at": "2026-01-05T16:00:00Z", "end": "2026-01-05T16:00:00Z", "name": "sentiment", "start": "2026-01-05T12:00:00Z", "value": "positive"}
+{"agent": "sentiment", "asset": "ETH-USD", "at": "2026-01-05T16:00:00Z", "end": "2026-01-05T16:00:00Z", "name": "sentiment", "start": "2026-01-05T12:00:00Z", "value": "positive"}
+{"agent": "sentiment", "asset": "BTC-USD", "at": "2026-01-05T20:00:00Z", "end": "2026-01-05T20:00:00Z", "name": "sentiment", "start": "2026-01-05T16:00:00Z", "value": "negative"}
+{"agent": "sentiment", "asset": "ETH-USD", "at": "2026-01-05T20:00:00Z", "end": "2026-01-05T20:00:00Z", "name": "sentiment", "start": "2026-01-05T16:00:00Z", "value": "negative"}
+{"agent": "sentiment", "asset": "BTC-USD", "at": "2026-01-06T00:00:00Z", "end": "2026-01-06T00:00:00Z", "name": "sentiment", "start": "2026-01-05T20:00:00Z", "value": "negative"}
+{"agent": "sentiment", "asset": "ETH-USD", "at": "2026-01-06T00:00:00Z", "end": "2026-01-06T00:00:00Z", "name": "sentiment", "start": "2026-01-05T20:00:00Z", "value": "neutral"}
+{"at": "2026-01-06T00:00:00Z", "decision": "610059208592c1ca2d493140", "name": "review", "value": "kept"}

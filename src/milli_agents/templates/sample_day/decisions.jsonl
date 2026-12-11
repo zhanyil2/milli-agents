@@ -1,0 +1,48 @@
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T00:00:00Z", "seen": {"items": [], "last": "95000.00"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T00:00:00Z", "seen": {"items": [], "last": "3200.00"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "neutral", "asset": "BTC-USD", "at": "2026-01-05T00:00:00Z", "seen": {"change_bps": 0, "last": "95000.00"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "neutral", "asset": "ETH-USD", "at": "2026-01-05T00:00:00Z", "seen": {"change_bps": 0, "last": "3200.00"}, "version": "sample-1"}
+{"agent": "trader", "answer": "flat", "asset": "BTC-USD", "at": "2026-01-05T00:00:00Z", "position": 0, "seen": {"last": "95000.00", "sentiment": "neutral"}, "version": "sample-1"}
+{"agent": "trader", "answer": "flat", "asset": "ETH-USD", "at": "2026-01-05T00:00:00Z", "position": 0, "seen": {"last": "3200.00", "sentiment": "neutral"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T02:00:00Z", "seen": {"items": [], "last": "95008.30"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T02:00:00Z", "seen": {"items": [], "last": "3213.13"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T04:00:00Z", "seen": {"items": ["n-001"], "last": "95235.76"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T04:00:00Z", "seen": {"items": [], "last": "3204.76"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "negative", "asset": "BTC-USD", "at": "2026-01-05T04:00:00Z", "seen": {"change_bps": -16, "last": "95235.76"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "negative", "asset": "ETH-USD", "at": "2026-01-05T04:00:00Z", "seen": {"change_bps": -30, "last": "3204.76"}, "version": "sample-1"}
+{"agent": "trader", "answer": "short", "asset": "BTC-USD", "at": "2026-01-05T04:00:00Z", "position": 0, "seen": {"last": "95235.76", "sentiment": "negative"}, "version": "sample-1"}
+{"agent": "trader", "answer": "short", "asset": "ETH-USD", "at": "2026-01-05T04:00:00Z", "position": 0, "seen": {"last": "3204.76", "sentiment": "negative"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T06:00:00Z", "seen": {"items": ["n-001"], "last": "94760.03"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T06:00:00Z", "seen": {"items": [], "last": "3214.37"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": true}, "asset": "BTC-USD", "at": "2026-01-05T08:00:00Z", "seen": {"items": [], "last": "94693.41"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T08:00:00Z", "seen": {"items": [], "last": "3222.37"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "negative", "asset": "BTC-USD", "at": "2026-01-05T08:00:00Z", "seen": {"change_bps": -22, "last": "94693.41"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "negative", "asset": "ETH-USD", "at": "2026-01-05T08:00:00Z", "seen": {"change_bps": -16, "last": "3222.37"}, "version": "sample-1"}
+{"agent": "trader", "answer": "short", "asset": "BTC-USD", "at": "2026-01-05T08:00:00Z", "position": -1, "seen": {"last": "94693.41", "sentiment": "negative"}, "version": "sample-1"}
+{"agent": "trader", "answer": "short", "asset": "ETH-USD", "at": "2026-01-05T08:00:00Z", "position": -1, "seen": {"last": "3222.37", "sentiment": "negative"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T10:00:00Z", "seen": {"items": ["n-002"], "last": "94730.12"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T10:00:00Z", "seen": {"items": [], "last": "3207.55"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T12:00:00Z", "seen": {"items": ["n-002"], "last": "95356.33"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": true}, "asset": "ETH-USD", "at": "2026-01-05T12:00:00Z", "seen": {"items": [], "last": "3200.47"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "positive", "asset": "BTC-USD", "at": "2026-01-05T12:00:00Z", "seen": {"change_bps": 38, "last": "95356.33"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "positive", "asset": "ETH-USD", "at": "2026-01-05T12:00:00Z", "seen": {"change_bps": 14, "last": "3200.47"}, "version": "sample-1"}
+{"agent": "trader", "answer": "long", "asset": "BTC-USD", "at": "2026-01-05T12:00:00Z", "position": -1, "seen": {"last": "95356.33", "sentiment": "positive"}, "version": "sample-1"}
+{"agent": "trader", "answer": "long", "asset": "ETH-USD", "at": "2026-01-05T12:00:00Z", "position": -1, "seen": {"last": "3200.47", "sentiment": "positive"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T14:00:00Z", "seen": {"items": [], "last": "95212.81"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T14:00:00Z", "seen": {"items": [], "last": "3363.85"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T16:00:00Z", "seen": {"items": [], "last": "95708.38"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T16:00:00Z", "seen": {"items": [], "last": "3374.95"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "positive", "asset": "BTC-USD", "at": "2026-01-05T16:00:00Z", "seen": {"change_bps": 12, "last": "95708.38"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "neutral", "asset": "ETH-USD", "at": "2026-01-05T16:00:00Z", "seen": {"change_bps": 8, "last": "3374.95"}, "version": "sample-1"}
+{"agent": "trader", "answer": "long", "asset": "BTC-USD", "at": "2026-01-05T16:00:00Z", "position": 1, "seen": {"last": "95708.38", "sentiment": "positive"}, "version": "sample-1"}
+{"agent": "trader", "answer": "flat", "asset": "ETH-USD", "at": "2026-01-05T16:00:00Z", "position": 1, "seen": {"last": "3374.95", "sentiment": "neutral"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": true}, "asset": "BTC-USD", "at": "2026-01-05T18:00:00Z", "seen": {"items": [], "last": "95573.62"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T18:00:00Z", "seen": {"items": [], "last": "3357.75"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T20:00:00Z", "seen": {"items": [], "last": "95401.23"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T20:00:00Z", "seen": {"items": [], "last": "3352.37"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "positive", "asset": "BTC-USD", "at": "2026-01-05T20:00:00Z", "seen": {"change_bps": 11, "last": "95401.23"}, "version": "sample-1"}
+{"agent": "sentiment", "answer": "neutral", "asset": "ETH-USD", "at": "2026-01-05T20:00:00Z", "seen": {"change_bps": 5, "last": "3352.37"}, "version": "sample-1"}
+{"agent": "trader", "answer": "long", "asset": "BTC-USD", "at": "2026-01-05T20:00:00Z", "position": 1, "seen": {"last": "95401.23", "sentiment": "positive"}, "version": "sample-1"}
+{"agent": "trader", "answer": "flat", "asset": "ETH-USD", "at": "2026-01-05T20:00:00Z", "position": 0, "seen": {"last": "3352.37", "sentiment": "neutral"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "BTC-USD", "at": "2026-01-05T22:00:00Z", "seen": {"items": [], "last": "95190.86"}, "version": "sample-1"}
+{"agent": "news", "answer": {"event": false}, "asset": "ETH-USD", "at": "2026-01-05T22:00:00Z", "seen": {"items": ["n-003"], "last": "3356.02"}, "version": "sample-1"}

@@ -1,0 +1,7 @@
+{"at": "2026-01-05T04:00:01Z", "decision": "a3c174eeda1e2470d068a841", "fee": 0.476083, "id": "f-001", "price": 95216.71, "quantity": -0.01}
+{"at": "2026-01-05T04:00:01Z", "decision": "31d5ddf3c3f6588511f910ce", "fee": 0.160205, "id": "f-002", "price": 3204.11, "quantity": -0.1}
+{"at": "2026-01-05T12:00:01Z", "decision": "d78512ad63f55ead42d31c83", "fee": 0.476877, "id": "f-003", "price": 95375.4, "quantity": 0.01}
+{"at": "2026-01-05T12:00:03Z", "decision": "d78512ad63f55ead42d31c83", "fee": 0.476924, "id": "f-004", "price": 95384.93, "quantity": 0.01}
+{"at": "2026-01-05T12:00:01Z", "decision": "73c598f1652dde33017815d2", "fee": 0.160055, "id": "f-005", "price": 3201.11, "quantity": 0.1}
+{"at": "2026-01-05T12:00:03Z", "decision": "73c598f1652dde33017815d2", "fee": 0.160071, "id": "f-006", "price": 3201.43, "quantity": 0.1}
+{"at": "2026-01-05T16:00:01Z", "decision": "aeb7199a0e8546ae005d193d", "fee": 0.168713, "id": "f-007", "price": 3374.27, "quantity": -0.1}
