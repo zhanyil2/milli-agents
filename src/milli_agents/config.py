@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import ipaddress
 import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import timedelta
+from fractions import Fraction
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -52,6 +56,27 @@ AGENT_NAME_RULE = "an agent's name is lower-case letters, digits and _, starts w
 _WINDOWS_DEVICES = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
+SOURCE_NAME_RULE = "a source's name is lower-case letters, digits and _, starts with a letter, at most 32 long"
+# The bars each exchange has: their length in seconds, and the exchange's word for it.
+EXCHANGE_BARS: dict[str, dict[int, Any]] = {
+    "binance": {60: "1m", 180: "3m", 300: "5m", 900: "15m", 1800: "30m", 3600: "1h", 7200: "2h", 14400: "4h"}
+    | {21600: "6h", 28800: "8h", 43200: "12h", 86400: "1d", 259200: "3d", 604800: "1w"},
+    "bybit": {60: "1", 180: "3", 300: "5", 900: "15", 1800: "30", 3600: "60", 7200: "120", 14400: "240"}
+    | {21600: "360", 43200: "720", 86400: "D", 604800: "W"},
+    "coinbase": {60: 60, 300: 300, 900: 900, 3600: 3600, 21600: 21600, 86400: 86400},
+    "kraken": {60: 1, 300: 5, 900: 15, 1800: 30, 3600: 60, 14400: 240, 86400: 1440, 604800: 10080, 1296000: 21600},
+    # OKX opens its bars of six hours and more by the clock of UTC+8, or of UTC where the word ends in utc.
+    "okx": {60: "1m", 180: "3m", 300: "5m", 900: "15m", 1800: "30m", 3600: "1H", 7200: "2H", 14400: "4H"}
+    | {21600: "6Hutc", 43200: "12Hutc", 86400: "1Dutc", 172800: "2Dutc", 259200: "3Dutc", 604800: "1Wutc"},
+}
+EXCHANGE_NAMES = {"binance": "Binance", "bybit": "Bybit", "coinbase": "Coinbase", "kraken": "Kraken", "okx": "OKX"}
+# Where data comes from: `milli_agents.sources` has one adapter for each.
+ADAPTER_NAMES = ("synthetic", "file", "api", *EXCHANGE_BARS)
+# A market as an exchange writes it, in the letters and digits a request carries as they are.
+SYMBOL = re.compile(r"(?=.{1,40}$)[A-Za-z0-9]+(?:[-_.:/][A-Za-z0-9]+)*")
+OKX_SPOT = re.compile(r"[A-Za-z0-9]+-[A-Za-z0-9]+")  # at OKX a longer name is a swap, a future or an option
+BAR_COLUMNS = ("asset", "time", "open", "high", "low", "close", "volume")
+ITEM_COLUMNS = ("id", "time", "source", "asset", "title", "text")
 _UNIT_SECONDS = {"m": 60, "h": 3600, "d": 86400, "w": 604800}
 _DURATION = re.compile(r"([1-9][0-9]*)([mhdw])")
 
@@ -64,8 +89,14 @@ def seconds(duration: str) -> int:
     return int(match[1]) * _UNIT_SECONDS[match[2]]
 
 
+LONGEST = "5200w"  # a bar, a delay, a step or a horizon: a hundred years
+
+
 def _duration(value: str) -> str:
-    seconds(value)
+    if not _DURATION.fullmatch(value):
+        seconds(value)  # which says how a duration is written
+    if len(value) > 12 or seconds(value) > seconds(LONGEST):
+        raise ValueError(f"is longer than {LONGEST}, which is a hundred years")
     return value
 
 
@@ -120,6 +151,53 @@ Number = Annotated[float, BeforeValidator(_not_bool)]
 Whole = Annotated[int, BeforeValidator(_not_bool)]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 AgentName = Annotated[str, StringConstraints(pattern=f"^{AGENT_NAME.pattern}$"), AfterValidator(_agent_name)]
+
+
+def _asset(value: str) -> str:
+    from .journal import Refused, line  # here, not above: the journal's module reads this one first
+
+    try:
+        return line(value, "", 64)
+    except Refused as refused:
+        raise ValueError(refused.message) from None
+
+
+def _moment(value: str) -> str:
+    """A moment, kept as it is written one way: `2026-01-05T04:00:00Z`."""
+    from .journal import stamp, utc
+
+    return stamp(utc(value))
+
+
+def _zone(value: str) -> str:
+    from .journal import utc
+
+    try:
+        if not re.fullmatch(r"Z|[+-][0-9]{2}(?::?[0-9]{2})?", value):
+            raise ValueError
+        utc(f"2000-01-01T00:00:00{value}")
+    except ValueError:
+        raise ValueError("must be Z, or hours and minutes from UTC such as +00:00 or -05:00") from None
+    return value
+
+
+def _param(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        raise ValueError("must be text or a number")
+    return value
+
+
+def _first_price(value: float) -> float:
+    if value < 0.01:
+        raise ValueError("must be at least 0.01")
+    if value > 1e12:
+        raise ValueError("must be at most 1e12")
+    return value
+
+
+Asset = Annotated[str, AfterValidator(_asset)]
+Moment = Annotated[str, AfterValidator(_moment)]
+Zone = Annotated[str, AfterValidator(_zone)]
 
 
 class _Settings(BaseModel):
@@ -293,10 +371,362 @@ class Optimize(_Settings):
         return data
 
 
+# ------------------------------------------------------------------- the data
+#
+# Where the system's data comes from. Each source names its adapter; the adapters themselves
+# are in `milli_agents.sources`, and each states the terms it relies on.
+
+
+class Notes(_Settings):
+    """Made-up notes that come before a move: something for an agent to learn from."""
+
+    every: Duration = "6h"  # one note an asset
+    right: Number = Field(0.7, ge=0, le=1)  # the share of notes that the price is then pushed to follow
+    move_bps: Number = Field(60, gt=0, le=1000)  # the size of that push, over `lasts`
+    lasts: Duration = "4h"
+
+
+MOST_MADE_UP = 1_000_000  # bars of all assets together that one made-up source makes
+_MOST_WANDER = 75 * 10**8  # where three typical wanders of a made-up price are a factor of e^15, up or down
+
+
+class SyntheticData(_Settings):
+    """Made-up bars, and notes if asked for. The same seed gives the same data on every system."""
+
+    adapter: Literal["synthetic"]
+    seed: Whole = Field(0, ge=0)
+    start: Moment = "2026-01-05T00:00:00Z"
+    bar: Duration = "1h"
+    bars: Whole = Field(720, ge=1, le=1_000_000)  # of each asset
+    assets: dict[Asset, Annotated[Number, AfterValidator(_first_price)]] = Field(
+        default_factory=lambda: {"BTC-USD": 95000.0, "ETH-USD": 3200.0}, min_length=1
+    )  # each with its first price
+    swing_bps: Number = Field(40, ge=0, le=1000)  # the most a bar moves by chance, either way
+    notes: Notes | None = None
+
+    @model_validator(mode="after")
+    def _fits_together(self) -> SyntheticData:
+        from .journal import utc
+
+        bar = seconds(self.bar)
+        try:
+            utc(self.start) + timedelta(seconds=bar * self.bars)
+        except OverflowError:
+            raise _At(("bars",), "ends after the year 9999: start earlier, or make fewer or shorter bars") from None
+        if self.bars * len(self.assets) > MOST_MADE_UP:
+            raise _At(
+                ("bars",),
+                f"makes {self.bars * len(self.assets)} bars for {len(self.assets)} assets: "
+                f"at most {MOST_MADE_UP} are made up in all",
+            )
+        if self.notes is not None:
+            for name in ("every", "lasts"):
+                if seconds(getattr(self.notes, name)) % bar:
+                    raise _At(("notes", name), f"must be a whole number of bars (bar: {self.bar})")
+            if seconds(self.notes.lasts) > seconds(self.notes.every):
+                raise _At(
+                    ("notes", "lasts"), f"is longer than every ({self.notes.every}): one push would run into the next"
+                )
+            # The push is spread over the bars it lasts, in hundredths of a basis point: less than one a bar is none.
+            if Fraction(repr(self.notes.move_bps)) * 100 < seconds(self.notes.lasts) // bar:
+                raise _At(
+                    ("notes", "move_bps"),
+                    f"is too small to move a price over {seconds(self.notes.lasts) // bar} bars: "
+                    "a push is at least a hundredth of a basis point a bar",
+                )
+        if self._wander(self.bars) > _MOST_WANDER:
+            fewest, most = 0, self.bars  # the most bars that stay within it lie between these
+            while most - fewest > 1:
+                middle = (fewest + most) // 2
+                fewest, most = (middle, most) if self._wander(middle) <= _MOST_WANDER else (fewest, middle)
+            moved = f"a swing of {self.swing_bps:g} basis points a bar"
+            if self.notes is not None:
+                moved += f" and a push of {self.notes.move_bps:g} every {self.notes.every}"
+            raise _At(
+                ("bars",),
+                f"is too many for {moved}: the price would wander too far to stay a price. "
+                f"Make at most {fewest} bars, or a smaller swing{'' if self.notes is None else ' or push'}",
+            )
+        return self
+
+    def _wander(self, bars: int) -> Fraction:
+        """How far a made-up price wanders in so many bars: three times the square of what
+        is typical, in basis points. Each bar adds its chance move, and each note its push
+        one way or the other."""
+        wander = bars * Fraction(repr(self.swing_bps)) ** 2
+        if self.notes is not None:
+            notes = bars // (seconds(self.notes.every) // seconds(self.bar)) + 1
+            wander += 3 * notes * Fraction(repr(self.notes.move_bps)) ** 2
+        return wander
+
+
+class _Table(_Settings):
+    """How rows of names and values, from a file or an API, are read as bars or as items."""
+
+    holds: Literal["bars", "items"] = "bars"
+    asset: Asset | None = None  # what every row is about, where the rows do not say
+    columns: dict[str, Text] = Field(default_factory=dict)  # the source's name for each of ours, where they differ
+    time_is: Literal["open", "close"] | None = None  # bars: what the time of a bar is
+    bar: Duration | None = None  # bars: how long a bar is
+    times: Literal["iso", "seconds", "milliseconds", "microseconds"] = "iso"  # how a time is written
+    zone: Zone | None = None  # for times written without one
+    delay: Duration | None = None  # how long after that it was known to you
+    feed: Text | None = None  # items: the source every row is from, where the rows do not say
+
+    @model_validator(mode="after")
+    def _reads_as_one_kind(self) -> _Table:
+        ours = BAR_COLUMNS if self.holds == "bars" else ITEM_COLUMNS
+        for name in self.columns:
+            if name not in ours:
+                raise _At(("columns", name), f"unknown: the columns of {self.holds} are {', '.join(ours)}")
+        if self.holds == "bars":
+            if self.feed is not None:
+                raise _At(("feed",), "is for items, and this source holds bars")
+            if self.time_is is None:
+                raise _At(
+                    ("time_is",),
+                    "is required: say whether the time of a bar is its open or its close. "
+                    "A bar is known only at its close",
+                )
+            if self.time_is == "open" and self.bar is None:
+                raise _At(("bar",), "is required with time_is: open: a bar's length says when it closed")
+        else:
+            for name in ("time_is", "bar"):
+                if getattr(self, name) is not None:
+                    raise _At((name,), "is for bars, and this source holds items")
+            if self.feed is not None and "source" in self.columns:
+                raise _At(("columns", "source"), "is given, and so is feed: one or the other")
+        if self.asset is not None and "asset" in self.columns:
+            raise _At(("columns", "asset"), "is given, and so is asset: one or the other")
+        if self.zone is not None and self.times != "iso":
+            raise _At(("zone",), f"is for times written as iso: {self.times} are counted from 1970 in UTC")
+        return self
+
+
+class FileData(_Table):
+    """Your own file: a CSV with a line of column names, or one JSON record a line."""
+
+    adapter: Literal["file"]
+    path: Text  # from the configuration's folder, or a whole path
+    separator: str = ","  # CSV: what stands between two values
+    header: list[Text] | None = Field(None, min_length=1)  # CSV: the columns' names, for a file without that line
+
+    @field_validator("path")
+    @classmethod
+    def _one_spelling(cls, path: str) -> str:
+        whole = PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()
+        if not whole and "\\" in path:
+            raise ValueError("write / between folders, not \\: that is the same path on every system")
+        if not path.lower().endswith((".csv", ".jsonl")):
+            raise ValueError(
+                "must end in .csv or .jsonl: a CSV file with a line of column names, or one JSON record a line"
+            )
+        return path
+
+    @field_validator("separator")
+    @classmethod
+    def _one_character(cls, separator: str) -> str:
+        if len(separator) != 1 or separator in '"\r\n':
+            raise ValueError("must be one character, such as , or ; or a tab")
+        return separator
+
+    @field_validator("header")
+    @classmethod
+    def _each_once(cls, header: list[str] | None) -> list[str] | None:
+        if header is not None and len(set(header)) < len(header):
+            twice = next(name for name in header if header.count(name) > 1)
+            raise ValueError(f"names {twice!r} twice")
+        return header
+
+    @model_validator(mode="after")
+    def _csv_settings_are_for_csv(self) -> FileData:
+        if self.path.lower().endswith(".jsonl"):
+            for name in ("header", "separator"):
+                if name in self.model_fields_set and getattr(self, name) is not None:
+                    raise _At((name,), "is for a CSV file: a line of JSON names its own values")
+        return self
+
+
+class Window(_Settings):
+    """How an API is asked for a stretch of time."""
+
+    start: Text | None = None  # the name of the parameter that carries the start
+    end: Text | None = None
+    written: Literal["iso", "seconds", "milliseconds"] = "iso"
+    most: Whole | None = Field(None, ge=1, le=100_000)  # bars the API gives at once: a longer stretch is asked in parts
+    pause: Number | None = Field(None, ge=0, le=60)  # seconds between two of those requests: 0.25 unless given
+
+
+# Headers that say how a request travels. A key sent under one of them would go astray, or not go at all.
+_OWN_HEADERS = frozenset(
+    "accept accept-encoding connection content-length content-type expect host keep-alive proxy-authorization "
+    "proxy-connection te trailer transfer-encoding upgrade user-agent via".split()
+)
+
+
+def _this_machine(host: str) -> bool:
+    """Whether `host` names this machine: localhost, or an address that never leaves it."""
+    host = host.removesuffix(".").lower()
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # An IPv4 address written as an IPv6 one is judged as the IPv4 address it is: by every
+    # version of Python alike, which they do not do by themselves.
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
+class ApiData(_Table):
+    """Your own API: one GET that answers with JSON records."""
+
+    adapter: Literal["api"]
+    url: Text
+    params: dict[str, Annotated[Any, AfterValidator(_param)]] = Field(default_factory=dict)  # sent as written
+    window: Window = Field(default_factory=Window)
+    key_env: Text | None = None  # the name of the environment variable that holds the key: never the key
+    auth: Literal["bearer", "header", "query"] = "bearer"  # how the key is sent
+    key_name: Text | None = None  # the header's or the parameter's name
+    records: Text | None = None  # where the records are in the answer, such as data.rows
+    fields: list[Text] | None = Field(None, min_length=1)  # the names of a record's values, when it is a list
+
+    @field_validator("fields")
+    @classmethod
+    def _each_field_once(cls, fields: list[str] | None) -> list[str] | None:
+        if fields is not None and len(set(fields)) < len(fields):
+            twice = next(name for name in fields if fields.count(name) > 1)
+            raise ValueError(f"names {twice!r} twice")
+        return fields
+
+    @field_validator("records")
+    @classmethod
+    def _names_and_dots(cls, records: str | None) -> str | None:
+        if records is not None and not all(records.split(".")):
+            raise ValueError("must be names separated by single dots, such as data.rows")
+        return records
+
+    @field_validator("url")
+    @classmethod
+    def _an_address(cls, url: str) -> str:
+        if not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+            raise ValueError(
+                "holds a space or a character that an address cannot carry: write it as the API's "
+                "documentation does, with %20 for a space"
+            )
+        try:
+            parts = urlsplit(url)
+            host, _ = parts.hostname, parts.port
+        except ValueError:
+            raise ValueError("is not an address: write it like https://data.example.com/v1/bars") from None
+        if parts.scheme not in ("http", "https") or not host:
+            raise ValueError("is not an address: write it like https://data.example.com/v1/bars")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("must not hold a name or a password: put the key in an environment variable (key_env)")
+        if parts.query or parts.fragment or "?" in url or "#" in url:
+            raise ValueError("must end before any ? or #: write what follows a ? under params")
+        if parts.scheme == "http" and not _this_machine(host):
+            raise ValueError("must start with https://: only an API on this machine may be read without it")
+        return url
+
+    @field_validator("key_env")
+    @classmethod
+    def _a_variable(cls, name: str | None) -> str | None:
+        if name is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(
+                "must be the name of an environment variable, such as MY_DATA_KEY: "
+                "the key itself is never written in this file"
+            )
+        return name
+
+    @model_validator(mode="after")
+    def _key_is_sent_one_way(self) -> ApiData:
+        # `auth: bearer` is what a file written out with every default says, so it alone names no key.
+        if self.key_env is None and (self.key_name is not None or self.auth != "bearer"):
+            raise _At(("key_env",), "is required: auth and key_name say how a key is sent, and no key is named")
+        if self.key_env is not None and self.auth != "bearer" and self.key_name is None:
+            raise _At(("key_name",), f"is required with auth: {self.auth}: the name the key is sent under")
+        if self.auth == "bearer" and self.key_name is not None:
+            raise _At(("key_name",), "is for auth: header or query; a bearer key is sent as Authorization: Bearer")
+        if self.key_name is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", self.key_name):
+            raise _At(("key_name",), "must be letters, digits, - and _ only")
+        if self.auth == "header" and self.key_name is not None and self.key_name.lower() in _OWN_HEADERS:
+            raise _At(
+                ("key_name",),
+                "is a header that every request carries for something else: "
+                "name the header your API reads its key from",
+            )
+        window = {"start": self.window.start, "end": self.window.end}
+        if window["end"] is not None and window["end"] == window["start"]:
+            raise _At(("window", "end"), "is the same parameter as start")
+        for name, parameter in window.items():
+            if parameter is not None and parameter in self.params:
+                raise _At(("window", name), "is also under params: the stretch of time needs parameters of its own")
+        if self.window.most is not None and self.holds != "bars":
+            raise _At(("window", "most"), "is for bars: a source of items is asked for its stretch in one request")
+        if self.window.most is not None and (self.bar is None or self.window.start is None or self.window.end is None):
+            raise _At(
+                ("window", "most"),
+                "needs window.start, window.end and bar: a long stretch of bars is asked in parts of that many",
+            )
+        if self.window.pause is not None and self.window.most is None:
+            raise _At(("window", "pause"), "is the wait between the parts of a long stretch: it needs window.most")
+        if self.auth == "query" and self.key_name is not None:
+            if self.key_name in self.params:
+                raise _At(("key_name",), "is also under params: the key needs a parameter of its own")
+            if self.key_name in window.values():
+                raise _At(("key_name",), "is also a parameter of window: the key needs a parameter of its own")
+        return self
+
+
+def _as_written(length: int) -> str:
+    """A bar's length in seconds as a duration: 3600 is 1h."""
+    for unit, size in (("w", 604800), ("d", 86400), ("h", 3600)):
+        if length % size == 0:
+            return f"{length // size}{unit}"
+    return f"{length // 60}m"
+
+
+class ExchangeData(_Settings):
+    """One market's candles from a named exchange's public API. No key is sent."""
+
+    adapter: Literal["binance", "bybit", "coinbase", "kraken", "okx"]
+    symbol: Text  # the market as the exchange writes it: BTCUSDT, BTC-USD, XBTUSD
+    bar: Duration  # how long a candle is: one of those the exchange has
+    asset: Asset | None = None  # what the system calls it; left out, the symbol
+    delay: Duration | None = None  # how long after a candle's close it was known to you
+
+    @field_validator("symbol")
+    @classmethod
+    def _as_an_exchange_writes_it(cls, symbol: str) -> str:
+        if not SYMBOL.fullmatch(symbol):
+            raise ValueError(
+                "must be the market as the exchange writes it, such as BTCUSDT or BTC-USD: letters and "
+                "digits, with a single . _ - / or : between them, at most 40 characters"
+            )
+        return symbol
+
+    @model_validator(mode="after")
+    def _a_bar_the_exchange_has(self) -> ExchangeData:
+        has = EXCHANGE_BARS[self.adapter]
+        if seconds(self.bar) not in has:
+            lengths = ", ".join(_as_written(length) for length in has)
+            raise _At(("bar",), f"{EXCHANGE_NAMES[self.adapter]} has no bars of {self.bar}: it has {lengths}")
+        if self.adapter == "okx" and not OKX_SPOT.fullmatch(self.symbol):
+            raise _At(
+                ("symbol",), "must be a spot market as OKX writes it, such as BTC-USDT: two names and a - between"
+            )
+        return self
+
+
+DataSource = Annotated[SyntheticData | FileData | ApiData | ExchangeData, Field(discriminator="adapter")]
+
+
 class Config(_Settings):
     purpose: Text  # read against Milli's use limits when a round is sent there
     mode: Literal["backtest", "paper"] = "backtest"
     agents: dict[AgentName, Agent] = Field(min_length=1)
+    data: dict[AgentName, DataSource] = Field(default_factory=dict)  # where its data comes from, source by source
     optimize: Optimize | None = None
 
     def target_of(self, slot_name: str) -> str:
@@ -473,9 +903,12 @@ def file_text(path: Path) -> str:
     try:
         # Windows PowerShell's `>` writes UTF-16 with a byte-order mark, and Windows editors
         # and spreadsheets put a mark on a UTF-8 file. Neither mark is part of the text.
-        return raw.decode("utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig")
+        text = raw.decode("utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig")
     except UnicodeDecodeError:
         raise refuse("the file is not UTF-8 text: save it as UTF-8") from None
+    if text[:4096].count("\x00") * 8 > len(text[:4096]):  # UTF-16 without its mark, read as UTF-8
+        raise refuse("the file is not UTF-8 text (every other byte is empty, as in UTF-16): save it as UTF-8")
+    return text
 
 
 def load_config(path: str | Path) -> Config:
@@ -567,6 +1000,11 @@ def _across_settings(config: Config, folder: Path | None) -> list[Problem]:
             wrong = _own_code(folder, slot.code) if folder is not None else None
             if wrong:
                 problems.append(Problem(f"{where}.code", wrong))
+    for name, source in config.data.items():
+        if source.adapter == "file" and folder is not None:
+            wrong = _data_file(folder, source.path)
+            if wrong:
+                problems.append(Problem(f"data.{name}.path", wrong))
     for name, agent in config.agents.items():
         if agent.model is None and name not in slots:
             problems.append(
@@ -610,10 +1048,40 @@ def _own_code(folder: Path, code: str) -> str | None:
     return None
 
 
+def data_path(folder: Path, path: str) -> Path:
+    """Where a data file is: `path` as written if it is a whole path, else from `folder`."""
+    if PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute():
+        return Path(path)
+    return folder.joinpath(*PurePosixPath(path).parts)
+
+
+def _data_file(folder: Path, path: str) -> str | None:
+    """Why the file that `path` names cannot be used, or None."""
+    if PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute():
+        whole = Path(path)
+        try:
+            return None if whole.is_file() else f"file not found: {whole}"
+        except OSError as error:
+            return f"cannot be looked up ({error.strerror or type(error).__name__}): {whole}"
+    parts = PurePosixPath(path).parts
+    up = 0
+    while up < len(parts) and parts[up] == "..":
+        up += 1
+    if ".." in parts[up:]:  # where a folder is a link, down and up again is not where it began
+        return "goes down into a folder and up again (..): write the path without that step"
+    return _own_code(folder.joinpath(*parts[:up]), "/".join(parts[up:]))
+
+
 # ------------------------------------------------- wording of a refused setting
 
 _SLOT_MODELS = {"all_answers": AllAnswers, "grpo": Grpo, "ppo": Ppo, "sac": Sac, "custom": Custom}
 _PARAM_MODELS = {"all_answers": AllAnswersParams, "grpo": GrpoParams, "ppo": PolicyParams, "sac": PolicyParams}
+_DATA_MODELS = {
+    "synthetic": SyntheticData,
+    "file": FileData,
+    "api": ApiData,
+    **dict.fromkeys(EXCHANGE_BARS, ExchangeData),
+}
 _SECTIONS = {
     (): Config,
     ("optimize",): Optimize,
@@ -640,6 +1108,9 @@ def _settings_at(parent: tuple) -> list[str]:
             model = Env
         elif len(rest) == 2 and rest[0] == "reward":
             model = Reward
+    if model is None and len(parent) >= 3 and parent[0] == "data":
+        inside = {(): _DATA_MODELS.get(parent[2]), ("notes",): Notes, ("window",): Window}
+        model = inside.get(parent[3:])
     return list(model.model_fields) if model else []
 
 
@@ -665,11 +1136,19 @@ def _problem(error: dict) -> Problem:
     kind, ctx, given = error["type"], error.get("ctx") or {}, error.get("input")
     # Inside a slot the location carries the slot's algorithm after its name; a file has no such level.
     in_slot = len(loc) > 3 and loc[:2] == ("optimize", "slots") and loc[3] in ALGOS
-    parts = [str(part) for part in (loc[:3] + loc[4:] if in_slot else loc)]
+    # The same for a source of data and its adapter.
+    in_source = len(loc) > 2 and loc[0] == "data" and loc[2] in ADAPTER_NAMES
+    parts = [str(part) for part in (loc[:3] + loc[4:] if in_slot else loc[:2] + loc[3:] if in_source else loc)]
 
     if kind == "value_error" and isinstance(ctx.get("error"), _At):
         parts.extend(ctx["error"].path)
         message = ctx["error"].message
+    elif kind == "union_tag_not_found" and loc[:1] == ("data",):
+        parts.append("adapter")
+        message = f"is required: {', '.join(ADAPTER_NAMES[:-1])} or {ADAPTER_NAMES[-1]}"
+    elif kind == "union_tag_invalid" and loc[:1] == ("data",):
+        parts.append("adapter")
+        message = f"must be one of {', '.join(ADAPTER_NAMES)}, not {ctx.get('tag')!r}"
     elif kind == "union_tag_not_found":
         parts.append("algo")
         message = "is required: all_answers (or list the answers), grpo, ppo, sac or custom"
@@ -687,6 +1166,8 @@ def _problem(error: dict) -> Problem:
         message = f"must be {ctx.get('expected')}, not {given!r}"
     elif kind == "string_pattern_mismatch" and loc[:1] == ("agents",):
         message = AGENT_NAME_RULE
+    elif kind == "string_pattern_mismatch" and loc[:1] == ("data",):
+        message = SOURCE_NAME_RULE
     elif kind in _WANTS_SETTINGS:
         message = "must hold settings (name: value), "
         message += "and nothing is written under it" if given is None else f"not {_written(given)}"

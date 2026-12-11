@@ -1,17 +1,19 @@
-"""The command line: `milli-agents check | show | init | replay | journal`."""
+"""The command line: `milli-agents check | show | init | data | replay | journal`."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from importlib import resources
 from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, dump_yaml, load_config
-from .journal import KINDS, Journal, JournalError, digest_of, stamp
+from .journal import KINDS, Journal, JournalError, digest_of, stamp, utc
 from .replay import load_day, replay, sample_day
+from .sources import DataError, open_sources, written
 
 SAMPLE = ("milli-agents.yaml", "my_rl/policy.py")
 
@@ -124,6 +126,45 @@ def _init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _data(args: argparse.Namespace) -> int:
+    """What each source of a configuration gives: how much, known from when to when, under
+    which terms, and the digest of it, which is the same on every machine for the same data."""
+    if args.config is not None:
+        config, folder, named = load_config(args.config), args.config.parent, str(args.config)
+    else:
+        sample = resources.files("milli_agents") / "templates" / SAMPLE[0]
+        config, folder, named = load_config(sample), None, "the sample configuration"
+    if args.start is not None and args.end is not None and args.end < args.start:
+        print(f"milli-agents data: --end, {stamp(args.end)}, is before --start, {stamp(args.start)}", file=sys.stderr)
+        return 2
+    sources = open_sources(config, folder)
+    if not sources:
+        print(f"{named} names no data: it has no data section.")
+        return 0
+    print(f"Data of {named}.")
+    for name, source in sources.items():
+        bars, items = source.bars(args.start, args.end), source.items(args.start, args.end)
+        print(f"  {name} ({source.adapter})")
+        print(f"    terms: {source.terms.line()}")
+        print(f"    bars: {_stretch(bars)}")
+        print(f"    items: {_stretch(items)}")
+        print(f"    digest: {digest_of(written(bars, items))}")
+    return 0
+
+
+def _stretch(records: list) -> str:
+    if not records:
+        return "0"
+    return f"{len(records)}, known from {stamp(records[0].at)} to {stamp(records[-1].at)}"
+
+
+def _moment(text: str):
+    try:
+        return utc(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{text!r} {error}") from None
+
+
 def _counts(counts: dict[str, int]) -> None:
     by_kind = ", ".join(f"{kind}s {counts[kind]}" for kind in KINDS)
     print(f"  decisions: {counts['decisions']}")
@@ -203,6 +244,11 @@ def main(argv: list[str] | None = None) -> int:
     init = commands.add_parser("init", help="write a sample configuration into a folder")
     init.add_argument("folder", type=Path, nargs="?", default=Path("."))
     init.set_defaults(run=_init)
+    data = commands.add_parser("data", help="say what the data sources of a configuration give, and under which terms")
+    data.add_argument("config", type=Path, nargs="?", help="a configuration; left out: the sample configuration")
+    data.add_argument("--start", type=_moment, metavar="TIME", help="only what became known from this time on")
+    data.add_argument("--end", type=_moment, metavar="TIME", help="only what became known up to this time")
+    data.set_defaults(run=_data)
     replayed = commands.add_parser("replay", help="replay a recorded day into a journal and print its digest")
     replayed.add_argument("folder", type=Path, nargs="?", help="a recorded day; left out: the sample day")
     replayed.add_argument("--journal", type=Path, help="the journal file to write; left out: none is kept")
@@ -214,7 +260,22 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
-        return args.run(args)
-    except (ConfigError, JournalError) as refused:
+        done = args.run(args)
+        sys.stdout.flush()  # here, where a full disk or a closed pipe can still be said in words
+        return done
+    except (ConfigError, JournalError, DataError) as refused:
         print(refused, file=sys.stderr)
         return 2
+    except OSError as error:
+        if error.filename is not None:  # a file, not the output: nothing this command expects
+            raise
+        # The output could not be written: a full disk, or a pipe whose reader has gone. What
+        # is still waiting to be written goes nowhere, so that leaving says nothing more.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        if not isinstance(error, BrokenPipeError):
+            said = error.strerror or type(error).__name__
+            print(f"milli-agents: its output could not be written ({said})", file=sys.stderr)
+        return 1

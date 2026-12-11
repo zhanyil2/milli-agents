@@ -590,6 +590,25 @@ def test_a_cell_too_long_or_a_quote_left_open_is_named_where_it_starts(day):
     assert problem.field == "line 2"
 
 
+@pytest.mark.parametrize(
+    "old, new, line",
+    [
+        ("BTC-USD,2026-01-05T00:00:00Z", '"BTC-USD" ,2026-01-05T00:00:00Z', 2),  # a space after the closing quote
+        ("BTC-USD,2026-01-05T00:00:00Z", '"BTC"-USD,2026-01-05T00:00:00Z', 2),  # text after the closing quote
+        ("asset,at,price", '"asset" ,at,price', 1),  # the same in the line of names
+        ("ETH-USD,2026-01-06T06:00:00Z,3370.33", 'ETH-USD,2026-01-06T06:00:00Z,"3370.33', 63),  # never closed
+    ],
+)
+def test_a_quote_that_does_not_close_its_value_is_refused_and_not_read_by_a_guess(day, old, new, line):
+    # A reader that forgives these reads all 62 prices, by taking the stray quote as part of
+    # a value or by ending a value where the file ends. What the file meant is not known.
+    change(day / "prices.csv", old, new)
+    [problem] = refused(day).problems
+    assert problem.field == f"line {line}" and problem.message.startswith("is not valid CSV (")
+    change(day / "prices.csv", new, '"' + old.replace(",", '","') + '"')  # every value quoted, and well
+    assert len(load_day(day).prices) == 62
+
+
 def test_a_day_that_is_not_the_journal_s_is_refused_before_anything_is_written(day):
     recorded = load_day(day)
     theirs = dataclasses.replace(recorded.decisions[30], answer="another answer")
