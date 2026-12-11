@@ -2,7 +2,7 @@
 
 A framework for multi-agent trading systems whose models learn by reinforcement learning in rounds, with [Milli](https://milli.training) as the default training backend. It runs on macOS, Windows and Linux.
 
-**Status: step RL-1 of the plan.** What exists is the package, the configuration schema with its defaults, and the command line that checks a configuration. Nothing trades and nothing trains yet. The repository is private and not published; no licence has been chosen.
+**Status: step RL-2 of the plan.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, and a command line for both. Nothing trades and nothing trains yet. The repository is private and not published; no licence has been chosen.
 
 ## Install
 
@@ -18,6 +18,8 @@ python -m pip install .
 milli-agents init my-system                      # writes a sample configuration and its own-code file
 milli-agents check my-system/milli-agents.yaml   # says what is wrong, setting by setting
 milli-agents show my-system/milli-agents.yaml    # prints every setting with its default filled in
+milli-agents replay                              # replays the sample day into a journal and prints its digest
+milli-agents journal my-journal.sqlite           # says what a journal file holds, and its digest
 ```
 
 `check` exits with 0 when the configuration is valid and with 2 when it is not. A refused configuration names the setting each problem is about, and lists every wrong setting together:
@@ -66,6 +68,63 @@ Rules that hold across settings:
 - A slot must name an agent, and a slot trained by `all_answers` or `grpo` needs that agent to have a model.
 - Rewards come from the built-in list: `pnl_net`, `drawdown_penalty`, `turnover_penalty`, `risk_adjusted`, `outcome_match`, `event_recall`, `false_alarm`, `lateness`, `invalid_answer`.
 - A setting that is unknown, or given twice, is refused. Nothing is silently ignored.
+
+## The journal
+
+The journal is the record that learning starts from: what each agent decided, and what became known afterwards. One journal is one sequence of decisions, such as a paper account or one backtest. It is one SQLite file.
+
+A **decision** has a time, an agent, an answer, and optionally the asset it is about, the model version that answered, the position held before it and what the agent was shown. Its id is made from the agent, the asset and the time, so a broker can carry it out with an order and bring it back with the fills.
+
+An **outcome** is something that became known later about a decision. There are four kinds, each added by its own joiner:
+
+| Kind | What it is | Joined from |
+|---|---|---|
+| `return` | The market's move from the decision to a horizon such as `4h`: the last price known at the horizon over the last price known at the decision, less one | Prices, each with the time it became known |
+| `fill` | What a broker executed for the decision: quantity, price and fee | Fills that carry the decision's id |
+| `label` | What the decision was later labelled as | Labels for one decision, or for an asset and a stretch of time |
+| `event` | Whether an event was confirmed within a horizon, and by what | Your own rule: a later item from a named source, a price move of a stated size, or either |
+
+Rules the journal keeps:
+
+- **Nothing is rewritten.** A decision is recorded once and an outcome is added once. The same thing again changes nothing. Something else in its place is refused, and a joiner that finds the data now disagrees with a recorded outcome reports it and keeps the record.
+- **Nothing from the future.** Every value has the time it became known, and is used only from then on. The price at a decision is the last one known at or before it. An outcome is dated when it became known, never before its decision.
+- **Nothing guessed.** An outcome that later data could still change is left waiting. A price as old as the horizon is not used, so an asset that stopped trading does not show a return of 0.
+- **An outcome does not depend on the answer.** It is a fact about what happened next, so a reward can be worked out from it for every answer the agent could have given.
+- **No account.** A fill has an id, a decision, a time, a quantity, a price and a fee. A field that names an account is refused.
+- **The same everywhere.** Times are UTC, kept as whole microseconds. Numbers are kept exactly. The arithmetic is the four basic operations, which give the same bits on every system.
+
+### Replaying a recorded day
+
+`milli-agents replay` moves a clock through a recorded day. At each look it records the decisions made by then and joins the outcomes that can be known by then. The journal comes out the same however often the clock is looked at, and on every system. Its digest shows that in one line:
+
+```text
+$ milli-agents replay
+Replayed the sample day, 2026-01-05T00:00:00Z to 2026-01-06T06:00:00Z.
+  decisions: 48
+  outcomes: 84 (returns 40, fills 7, labels 13, events 24)
+  new this time: 48 decisions, 84 outcomes
+  waiting for later data: 8
+  digest: sha256:a7e01f7a4ca93520a2b934a5f90d80ba560b23e9d63f34040b794ea2aae1e7d5
+```
+
+The sample day comes with the package: three agents on two made-up price paths. No market data is bundled. The eight outcomes that wait are day-long returns whose horizon lies past the end of the recorded data.
+
+`milli-agents replay my-day --journal my-journal.sqlite` replays a day of your own into a file. Replaying the same day into the same file again adds nothing. It exits with 1 when the day's data disagrees with outcomes the journal already holds, and with 2 when the day cannot be read or its decisions are not the journal's. `milli-agents journal my-journal.sqlite --export lines.jsonl` writes the journal as lines of JSON; the digest is the SHA-256 of that file.
+
+A recorded day is a folder:
+
+| File | What it holds |
+|---|---|
+| `day.yaml` | `start`, `end`, the `step` between looks at the clock, and which outcomes to join: `returns` (a `horizon`, and optionally the `agents` it is for) and `events` (a `name`, a `horizon`, and `sources`, a `move`, or both) |
+| `decisions.jsonl` | One decision a line: `at`, `agent`, `answer`, and optionally `asset`, `version`, `position`, `seen` |
+| `prices.csv` | The columns `asset`, `at` and `price`. `at` is when the price became known: a bar's close, not its open |
+| `items.jsonl` | News items: `id`, `at`, `source`, and optionally `asset` |
+| `fills.jsonl` | `id`, `decision`, `at`, `quantity` (below zero for a sale), `price`, and optionally `fee` |
+| `labels.jsonl` | `name`, `value`, `at`, and either `decision` or `asset` with `start` and `end` (and optionally `agent`) |
+
+Only `day.yaml` and `decisions.jsonl` are required. Every time is written with its zone, like `2026-01-05T04:00:00Z`. A wrong line is refused with its file, its line and its field named, and an unknown field or a name given twice is refused too.
+
+The replay is a check of the journal and its joiners. It does not run agents against a market: that is the simulator, in a later step.
 
 ## Development
 
