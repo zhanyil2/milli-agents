@@ -410,6 +410,20 @@ def test_a_redirect_is_not_followed_so_the_key_goes_nowhere_else(server):
         elsewhere.close()
 
 
+def test_this_machine_is_not_asked_through_a_proxy_which_would_be_handed_the_key(server, monkeypatch):
+    proxy = Server()
+    try:
+        for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(name, proxy.url)
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        server.answer = (200, {}, b"[]")
+        assert web.get(f"{server.url}/v1/bars", {"Authorization": f"Bearer {SECRET}"}) == b"[]"
+        assert proxy.asked == [] and len(server.asked) == 1
+    finally:
+        proxy.close()
+
+
 def test_an_answer_that_is_too_long_is_not_read_to_its_end(server):
     server.answer = (200, {}, b"x" * 5000)
     with pytest.raises(web.Unanswered, match="answered with more than 4000 bytes: ask for a shorter stretch of time"):
@@ -428,7 +442,7 @@ def test_an_address_where_nothing_listens_is_said_so():
     url = closed.url
     closed.close()
     with pytest.raises(web.Unanswered, match="could not be reached"):
-        web.get(url, {}, timeout=2)
+        web.get(url, {}, timeout=20)  # Windows takes two seconds to say that nothing listens
 
 
 def test_the_adapter_and_the_request_work_together(server, monkeypatch):
