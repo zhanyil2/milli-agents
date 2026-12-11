@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from milli_agents.journal import Decision, Journal, Outcome, Refused
+from milli_agents.journal import Decision, Journal, JournalError, Outcome, Refused
 from milli_agents.outcomes import (
     EventRule,
     Fill,
@@ -208,6 +208,9 @@ def test_a_horizon_is_a_number_and_a_unit(horizon):
         (lambda: Price("BTC-USD", at(0), float("inf")), "price"),
         (lambda: Price("BTC-USD", at(0), "100"), "price"),
         (lambda: Price("BTC-USD", at(0), True), "price"),
+        (lambda: Price("BTC-USD", at(0), 10**400), "price"),
+        (lambda: Fill("f-1", "d", at(0), 2**53 + 1, 1.0), "quantity"),
+        (lambda: Fill("f-1", "d", at(0), 1.0, 1.0, -(10**400)), "fee"),
         (lambda: Price("", at(0), 1.0), "asset"),
         (lambda: Price("BTC-USD", "2026-01-05T00:00:00", 1.0), "at"),
         (lambda: Item("", at(0), "blog"), "id"),
@@ -529,3 +532,85 @@ def test_a_recorded_event_is_kept_when_the_data_changes():
 def test_joined_reports_add_up():
     total = Joined(1, 2, 3, ("a",), ("x",)) + Joined(10, 20, 30, ("b",), ())
     assert total == Joined(11, 22, 33, ("a", "b"), ("x",))
+
+
+# --------------------------------------------- what the independent review found
+
+
+@pytest.mark.parametrize(
+    "move, entry, price, confirmed",
+    [
+        (0.2, 10.0, 12.0, True),  # in doubles, 12 / 10 - 1 is 0.19999999999999996
+        (0.2, 100.0, 120.0, True),
+        (0.2, 100.0, 80.0, True),
+        (0.1, 100.0, 90.0, True),
+        (0.15, 100.0, 115.0, True),
+        (0.4, 100.0, 140.0, True),
+        (0.07, 100.0, 93.0, True),
+        (0.07, 100.0, 107.0, True),
+        (0.03, 3203.67, 3299.79, True),  # 3% of 3203.67 is 96.1101
+        (0.03, 3203.67, 3299.78, False),
+        (0.2, 100.0, 119.99, False),
+        (0.2, 100.0, 80.01, False),
+        (0.07, 100.0, 106.99, False),
+        (1e-9, 1e9, 1e9 + 1, True),
+        (1e-9, 1e9, 1e9 + 0.5, False),
+    ],
+)
+def test_a_move_of_exactly_the_stated_size_confirms(move, entry, price, confirmed):
+    d = decided(0, agent="news")
+    with journal_with(d) as journal:
+        rule = EventRule("moved", "4h", move=move)
+        assert join_events(journal, rule, until=at(4), prices=[P(0, entry), P(1, price)]) == Joined(added=1)
+        [outcome] = journal.outcomes()
+        assert outcome.value["confirmed"] is confirmed
+        if confirmed:
+            assert outcome.value == {"confirmed": True, "by": "move", "move": price / entry - 1.0}
+
+
+def test_the_decisions_to_judge_can_be_named():
+    mine, theirs = decided(0), decided(0, agent="news")
+    with journal_with(mine, theirs) as journal:
+        data = [P(0, 100.0), P(4, 125.0)]
+        assert join_returns(journal, data, "4h", decisions=[mine.id, "f" * 24]) == Joined(added=1)
+        assert join_events(journal, BY_ITEM, until=at(4), decisions=iter([mine.id])) == Joined(added=1)
+        assert {outcome.decision for outcome in journal.outcomes()} == {mine.id}
+        assert join_returns(journal, data, "4h", decisions=[mine.id], agents=["news"]) == Joined()
+        # Data that does not cover a decision says nothing about it: no outcome, and no report either.
+        assert join_returns(journal, [], "2h", until=at(9), decisions=[]) == Joined()
+        assert join_events(journal, BY_MOVE, until=at(9), decisions=[]) == Joined()
+        assert len(journal.outcomes()) == 2
+
+
+def test_data_about_another_day_does_not_contradict_what_is_recorded():
+    monday = decided(8, agent="news")
+    tuesday = decided(32, agent="news")
+    with journal_with(monday) as journal:
+        join_events(journal, BY_ITEM, until=at(24), items=[an_item("n-1", 9, 30)], decisions=[monday.id])
+        journal.record(tuesday)
+        done = join_events(journal, BY_ITEM, until=at(48), items=[], decisions=[tuesday.id])
+        assert done == Joined(added=1)
+        assert [(o.decision, o.value["confirmed"]) for o in journal.outcomes()] == [
+            (monday.id, True),
+            (tuesday.id, False),
+        ]
+
+
+def test_one_horizon_goes_by_one_name():
+    with journal_with(decided(0)) as journal:
+        join_returns(journal, [P(0, 100.0), P(4, 125.0)], "4h")
+        with pytest.raises(JournalError, match="'4h'"):
+            join_returns(journal, [P(0, 100.0), P(4, 150.0)], "240m")
+        assert [outcome.name for outcome in journal.outcomes()] == ["4h"]
+        assert join_returns(journal, [P(0, 100.0), P(1, 110.0)], "60m") == Joined(added=1)
+        with pytest.raises(JournalError, match="'60m'"):
+            join_returns(journal, [], "1h")
+        assert join_returns(journal, [P(0, 100.0), P(4, 125.0)], "4h") == Joined(already=1)
+
+
+def test_a_recorded_return_that_the_data_can_no_longer_give_is_kept_and_counted_as_already_there():
+    with journal_with(decided(0)) as journal:
+        join_returns(journal, [P(0, 100.0), P(4, 125.0)], "4h")
+        assert join_returns(journal, [P(0, 100.0), P(9, 125.0)], "4h") == Joined(already=1)
+        assert join_returns(journal, [P(0, 100.0)], "4h") == Joined(already=1)
+        assert journal.outcomes()[0].value["return"] == 0.25

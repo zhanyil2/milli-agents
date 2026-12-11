@@ -82,16 +82,17 @@ An **outcome** is something that became known later about a decision. There are 
 | `return` | The market's move from the decision to a horizon such as `4h`: the last price known at the horizon over the last price known at the decision, less one | Prices, each with the time it became known |
 | `fill` | What a broker executed for the decision: quantity, price and fee | Fills that carry the decision's id |
 | `label` | What the decision was later labelled as | Labels for one decision, or for an asset and a stretch of time |
-| `event` | Whether an event was confirmed within a horizon, and by what | Your own rule: a later item from a named source, a price move of a stated size, or either |
+| `event` | Whether an event was confirmed within a horizon, and by what | Your own rule: a later item from a named source, a price that has moved by a stated share or more, or either |
 
 Rules the journal keeps:
 
-- **Nothing is rewritten.** A decision is recorded once and an outcome is added once. The same thing again changes nothing. Something else in its place is refused, and a joiner that finds the data now disagrees with a recorded outcome reports it and keeps the record.
+- **Nothing is rewritten.** A decision is recorded once and an outcome is added once. The same thing again changes nothing. Something else in its place is refused, and a joiner that finds the data now gives another outcome than the one recorded reports it and keeps the record.
 - **Nothing from the future.** Every value has the time it became known, and is used only from then on. The price at a decision is the last one known at or before it. An outcome is dated when it became known, never before its decision.
-- **Nothing guessed.** An outcome that later data could still change is left waiting. A price as old as the horizon is not used, so an asset that stopped trading does not show a return of 0.
+- **Nothing guessed.** An outcome that later data could still change is left waiting. A price as old as the horizon is not used, so an asset that stopped trading does not show a return of 0. A joiner judges a decision from the data it is given, so it is told which decisions that data covers.
 - **An outcome does not depend on the answer.** It is a fact about what happened next, so a reward can be worked out from it for every answer the agent could have given.
 - **No account.** A fill has an id, a decision, a time, a quantity, a price and a fee. A field that names an account is refused.
-- **The same everywhere.** Times are UTC, kept as whole microseconds. Numbers are kept exactly. The arithmetic is the four basic operations, which give the same bits on every system.
+- **The same everywhere.** Times are UTC, kept as whole microseconds, and read by one fixed pattern. Numbers are kept exactly, and a whole number too large for that (above 2^53) is refused where a number is measured. The arithmetic is the four basic operations, which give the same bits on every system. Whether a price has moved by the stated share is worked exactly on the numbers as written: from 10 to 12 is a move of 0.2.
+- **Every refusal names the file.** A file that is not a journal, one that cannot be read or written, one that another program is writing and one that another program changed are each refused with the file's name.
 
 ### Replaying a recorded day
 
@@ -104,12 +105,14 @@ Replayed the sample day, 2026-01-05T00:00:00Z to 2026-01-06T06:00:00Z.
   outcomes: 84 (returns 40, fills 7, labels 13, events 24)
   new this time: 48 decisions, 84 outcomes
   waiting for later data: 8
-  digest: sha256:a7e01f7a4ca93520a2b934a5f90d80ba560b23e9d63f34040b794ea2aae1e7d5
+  digest: sha256:f8832c85710861db8e876f58876f1e09a49b9a5868be3f13e5242c6a2630da49
 ```
 
 The sample day comes with the package: three agents on two made-up price paths. No market data is bundled. The eight outcomes that wait are day-long returns whose horizon lies past the end of the recorded data.
 
-`milli-agents replay my-day --journal my-journal.sqlite` replays a day of your own into a file. Replaying the same day into the same file again adds nothing. It exits with 1 when the day's data disagrees with outcomes the journal already holds, and with 2 when the day cannot be read or its decisions are not the journal's. `milli-agents journal my-journal.sqlite --export lines.jsonl` writes the journal as lines of JSON; the digest is the SHA-256 of that file.
+`milli-agents replay my-day --journal my-journal.sqlite` replays a day of your own into a file. Replaying the same day into the same file again adds nothing. It exits with 1 when the day's data gives other outcomes than the journal already holds, and with 2 when the day or the journal cannot be read, or the day's decisions are not the journal's; in that last case nothing is written. `milli-agents journal my-journal.sqlite --export lines.jsonl` writes the journal as lines of JSON; the digest is the SHA-256 of that file.
+
+One journal takes one day after another. A replay judges the returns and events of its own folder's decisions only, because its prices and items say nothing about another day's. So an outcome whose horizon runs past the folder's `end` waits, and it is joined when a folder that covers both the decision and the horizon is replayed. A folder may cover any stretch of time, and may overlap what was replayed before.
 
 A recorded day is a folder:
 
@@ -122,9 +125,9 @@ A recorded day is a folder:
 | `fills.jsonl` | `id`, `decision`, `at`, `quantity` (below zero for a sale), `price`, and optionally `fee` |
 | `labels.jsonl` | `name`, `value`, `at`, and either `decision` or `asset` with `start` and `end` (and optionally `agent`) |
 
-Only `day.yaml` and `decisions.jsonl` are required. The records of a file may come in any order, and a record dated after the day's `end` is not used. Every time is written with its zone, like `2026-01-05T04:00:00Z`. A wrong line is refused with its file, its line and its field named, and an unknown field or a name given twice is refused too.
+Only `day.yaml` and `decisions.jsonl` are required. The records of a file may come in any order, and a record dated after the day's `end` is not used. Every time is written with its zone, like `2026-01-05T04:00:00Z`, with at most six digits after the seconds. A wrong line is refused with its file, its line and its field named, and an unknown field or a name given twice is refused too. So is a file in the folder whose name is nearly one of the six (`Prices.csv`, `fill.jsonl`), or any other `.csv`, `.jsonl`, `.json`, `.yaml` or `.yml` file: left alone, it would be read on one system and silently left out on another.
 
-The replay is a check of the journal and its joiners. It does not run agents against a market: that is the simulator, in a later step.
+The replay is a check of the journal and its joiners. It does not run agents against a market: that is the simulator, in a later step. It does the whole join again at every look at the clock, so a long recording with a short `step` is slow; at most 100,000 looks are made.
 
 ## Development
 

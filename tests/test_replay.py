@@ -25,14 +25,14 @@ import sample_day_maker
 
 from milli_agents.cli import main
 from milli_agents.config import ConfigError
-from milli_agents.journal import Journal, JournalError, decision_id, utc
+from milli_agents.journal import Journal, JournalError, canon, decision_id, stamp, utc
 from milli_agents.replay import load_day, replay, sample_day
 
 pytestmark = pytest.mark.portability
 
 HERE = Path(__file__).resolve().parent
 GOLDEN = HERE / "golden" / "sample_day.jsonl"
-DIGEST = "sha256:a7e01f7a4ca93520a2b934a5f90d80ba560b23e9d63f34040b794ea2aae1e7d5"
+DIGEST = "sha256:f8832c85710861db8e876f58876f1e09a49b9a5868be3f13e5242c6a2630da49"
 FILLS = 7
 COUNTS = {"decisions": 48, "return": 40, "fill": FILLS, "label": 13, "event": 24}
 
@@ -128,34 +128,6 @@ def test_nothing_from_after_the_day_s_end_is_used(day):
             assert (done.waiting, done.without, done.differs) == (8, (), ())
 
 
-def test_at_each_look_the_journal_holds_what_was_known_by_then_and_no_more(day):
-    # The replay is stopped part-way by a decision that the journal holds differently. What
-    # it had written by then is the golden journal up to the look before, and nothing later.
-    # The file lists the decisions latest first, which must not matter.
-    lines = (day / "decisions.jsonl").read_text(encoding="utf-8").splitlines()
-    (day / "decisions.jsonl").write_text("\n".join(reversed(lines)) + "\n", encoding="utf-8", newline="\n")
-    recorded = load_day(day)
-    stop = recorded.decisions[30]
-    look_before = stop.at - timedelta(hours=1)
-    assert stop.at == utc("2026-01-05T14:00:00Z") and recorded.day.step == "1h"
-    with Journal() as journal:
-        journal.record(dataclasses.replace(stop, answer="another answer"))
-        with pytest.raises(JournalError, match="never rewritten"):
-            replay(recorded, journal)
-        known = [
-            (line["id"], outcome["kind"], outcome["name"])
-            for line in golden()
-            for outcome in line["outcomes"]
-            if utc(outcome["at"]) <= look_before
-        ]
-        assert len(known) > 20
-        assert sorted((o.decision, o.kind, o.name) for o in journal.outcomes()) == sorted(known)
-        assert all(decision.at <= stop.at for decision in journal.decisions())
-        assert {decision.id for decision in journal.decisions() if decision.at < stop.at} == {
-            line["id"] for line in golden() if utc(line["at"]) < stop.at
-        }
-
-
 def test_replaying_again_adds_nothing(tmp_path):
     path = tmp_path / "j.sqlite"
     with Journal(path) as journal:
@@ -166,23 +138,56 @@ def test_replaying_again_adds_nothing(tmp_path):
         assert journal.digest() == DIGEST
 
 
-def test_a_return_in_the_golden_journal_worked_by_hand():
+def test_every_return_in_the_golden_journal_worked_from_the_prices():
     prices = {
         (row["asset"], row["at"]): row["price"]
         for row in csv.DictReader(io.StringIO(sample_day_maker.files()["prices.csv"]))
     }
-    for asset, decided, horizon_end in (
-        ("BTC-USD", "2026-01-05T08:00:00Z", "2026-01-05T12:00:00Z"),
-        ("ETH-USD", "2026-01-05T20:00:00Z", "2026-01-06T00:00:00Z"),
-    ):
-        [line] = [x for x in golden() if (x["agent"], x["asset"], x["at"]) == ("sentiment", asset, decided)]
-        [joined] = [o for o in line["outcomes"] if o["kind"] == "return"]
-        entry, leave = prices[(asset, decided)], prices[(asset, horizon_end)]
-        assert (joined["name"], joined["at"]) == ("4h", horizon_end)
-        assert joined["value"]["entry"] == float(entry) and joined["value"]["exit"] == float(leave)
-        assert joined["value"]["entry_at"] == decided and joined["value"]["exit_at"] == horizon_end
-        exact = Fraction(leave) / Fraction(entry) - 1
-        assert abs(Fraction(joined["value"]["return"]) - exact) < Fraction(1, 10**12)
+    worked = 0
+    for line in golden():
+        for joined in (outcome for outcome in line["outcomes"] if outcome["kind"] == "return"):
+            horizon_end = stamp(utc(line["at"]) + timedelta(hours={"4h": 4, "24h": 24}[joined["name"]]))
+            entry, leave = prices[(line["asset"], line["at"])], prices[(line["asset"], horizon_end)]
+            assert joined["at"] == horizon_end
+            assert joined["value"]["entry"] == float(entry) and joined["value"]["exit"] == float(leave)
+            assert (joined["value"]["entry_at"], joined["value"]["exit_at"]) == (line["at"], horizon_end)
+            exact = Fraction(leave) / Fraction(entry) - 1
+            assert abs(Fraction(joined["value"]["return"]) - exact) < Fraction(1, 10**12)
+            worked += 1
+    assert worked == 40
+
+
+def test_every_event_in_the_golden_journal_worked_from_the_files():
+    # By the day's rule, written out again here: within four hours after the decision, an
+    # exchange notice about the asset, or a price 3% or more away from the price at the decision.
+    made = sample_day_maker.files()
+    rows = csv.DictReader(io.StringIO(made["prices.csv"]))
+    prices = [(row["asset"], utc(row["at"]), Fraction(row["price"])) for row in rows]
+    items = [json.loads(line) for line in made["items.jsonl"].splitlines()]
+    worked = 0
+    for line in golden():
+        for joined in (outcome for outcome in line["outcomes"] if outcome["kind"] == "event"):
+            start, end = utc(line["at"]), utc(line["at"]) + timedelta(hours=4)
+            [entry] = [price for asset, at, price in prices if (asset, at) == (line["asset"], start)]
+            found = [
+                (utc(item["at"]), 0, item["id"])
+                for item in items
+                if (item["asset"], item["source"]) == (line["asset"], "exchange_notice")
+                and start < utc(item["at"]) <= end
+            ]
+            found += [
+                (at, 1, None)
+                for asset, at, price in prices
+                if asset == line["asset"] and start < at <= end and abs(price - entry) * 100 >= 3 * entry
+            ]
+            if found:
+                at, by, item = min(found, key=lambda one: one[:2])
+                assert (joined["at"], joined["value"]["confirmed"]) == (stamp(at), True)
+                assert (joined["value"]["by"], joined["value"].get("item")) == (("item", "move")[by], item)
+            else:
+                assert (joined["at"], joined["value"]) == (stamp(end), {"confirmed": False})
+            worked += 1
+    assert worked == 24
 
 
 def test_the_planted_events_are_found():
@@ -521,3 +526,250 @@ def test_the_commands_run_as_a_program_whatever_the_console(tmp_path, encoding):
 
 def test_the_readme_states_the_digest_of_the_sample_day():
     assert DIGEST in (HERE.parent / "README.md").read_text(encoding="utf-8")
+
+
+# --------------------------------------------- what the independent review found
+
+
+def test_a_line_ends_at_a_line_feed_and_nowhere_else(day):
+    # JSON takes these three characters inside text as they are, and Python's splitlines()
+    # ends a line at each of them.
+    odd = "halts all withdrawals\u0085"
+    lines = (day / "decisions.jsonl").read_text(encoding="utf-8").split("\n")
+    lines[2] = lines[2].replace('"seen": {', '"seen": {"headline": "' + odd + '", ', 1)
+    assert odd in lines[2]
+    (day / "decisions.jsonl").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    recorded = load_day(day)
+    assert len(recorded.decisions) == 48
+    assert [d.seen["headline"] for d in recorded.decisions if "headline" in d.seen] == [odd]
+    lines[4] = "{broken"
+    (day / "decisions.jsonl").write_text("\r\n".join(lines), encoding="utf-8", newline="\n")
+    assert [p.field for p in refused(day).problems] == ["line 5"]
+
+
+@pytest.mark.parametrize(
+    "name, old, new, field, why",
+    [
+        ("day.yaml", "  - name: confirmed", '  - name: "con\\tfirmed"', "events.0", "one line"),
+        ("day.yaml", "  - name: confirmed", f"  - name: {'n' * 201}", "events.0", "at most 200"),
+        ("day.yaml", "sources: [exchange_notice]", 'sources: ["exchange\\u0007notice"]', "events.0", "one line"),
+        ("day.yaml", "step: 1h ", "step: 100000000000000w ", "step", "5200w"),
+        ("day.yaml", "horizon: 24h,", "horizon: 100000000000000w,", "returns.1.horizon", "5200w"),
+        ("day.yaml", "    horizon: 4h", "    horizon: 5201w", "events.0.horizon", "5200w"),
+        ("day.yaml", 'start: "2026-01-05T00:00:00Z"', 'start: "0001-01-01T00:00:00Z"', "step", "looks"),
+        ("day.yaml", "step: 1h ", "", "step", "looks"),  # a hundred years, at the step used when none is given
+        ("day.yaml", "agents: [sentiment, news]", "agents: []", "returns.0.agents", "at least 1"),
+        ("day.yaml", "    agents: [news]", "    agents: []", "events.0.agents", "at least 1"),
+        ("decisions.jsonl", '"position": 0', '"position": ' + "9" * 400, "line 5: position", "exactly"),
+        ("decisions.jsonl", '"agent": "news"', '"agent": "nul"', "line 1: agent", "device name"),
+        ("fills.jsonl", '"quantity": -0.01', '"quantity": -' + "9" * 400, "line 1: quantity", "exactly"),
+        ("fills.jsonl", '"fee": 0.476083', '"fee": 9007199254740993', "line 1: fee", "exactly"),
+        ("fills.jsonl", '"at": "2026-01-05T04:00:01Z"', '"at": "2026-01-05T04:00:01.0000001Z"', "line 1: at", "micro"),
+    ],
+)
+def test_what_ended_in_a_traceback_is_named(day, name, old, new, field, why):
+    if "looks" in why and not new:
+        change(day / name, 'start: "2026-01-05T00:00:00Z"', 'start: "1926-01-05T00:00:00Z"')
+    change(day / name, old, new)
+    problem = refused(day)
+    assert problem.source.name == name
+    assert [(p.field, why in p.message) for p in problem.problems] == [(field, True)], str(problem)
+
+
+def test_a_cell_too_long_or_a_quote_left_open_is_named_where_it_starts(day):
+    rows = (day / "prices.csv").read_text(encoding="utf-8").splitlines()
+    too_long = [*rows[:5], f"BTC-USD,2026-01-07T00:00:00Z,{'9' * 200_000}", *rows[5:]]
+    (day / "prices.csv").write_text("\n".join(too_long) + "\n", encoding="utf-8", newline="\n")
+    [problem] = refused(day).problems
+    assert problem.field == "line 6" and "not valid CSV" in problem.message
+    left_open = [rows[0], '"' + rows[1], *rows[2:]]
+    (day / "prices.csv").write_text("\n".join(left_open) + "\n", encoding="utf-8", newline="\n")
+    [problem] = refused(day).problems
+    assert problem.field == "line 2"
+
+
+def test_a_day_that_is_not_the_journal_s_is_refused_before_anything_is_written(day):
+    recorded = load_day(day)
+    theirs = dataclasses.replace(recorded.decisions[30], answer="another answer")
+    with Journal() as journal:
+        journal.record(theirs)
+        before = journal.export()
+        with pytest.raises(JournalError, match="never rewritten"):
+            replay(recorded, journal)
+        assert journal.export() == before and journal.counts()["decisions"] == 1
+
+
+@pytest.mark.parametrize("step", ["1h", "7m"])
+@pytest.mark.parametrize(
+    "moment",
+    [
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T09:30:00Z",
+        "2026-01-05T13:59:59.999999Z",
+        "2026-01-05T14:00:00Z",
+        "2026-01-05T16:00:01Z",
+        "2026-01-06T00:00:00Z",
+    ],
+)
+def test_stopped_at_any_moment_the_journal_holds_what_was_known_by_then_and_no_more(day, moment, step):
+    # The file lists the decisions latest first, which must not matter.
+    lines = (day / "decisions.jsonl").read_text(encoding="utf-8").splitlines()
+    (day / "decisions.jsonl").write_text("\n".join(reversed(lines)) + "\n", encoding="utf-8", newline="\n")
+    recorded = load_day(day)
+    stopped = dataclasses.replace(recorded, day=recorded.day.model_copy(update={"end": utc(moment), "step": step}))
+    with Journal() as journal:
+        replay(stopped, journal)
+        assert [d.id for d in journal.decisions()] == [x["id"] for x in golden() if utc(x["at"]) <= utc(moment)]
+        known = [
+            (line["id"], outcome["kind"], outcome["name"], outcome["at"], canon(outcome["value"]))
+            for line in golden()
+            for outcome in line["outcomes"]
+            if utc(outcome["at"]) <= utc(moment)
+        ]
+        held = [(o.decision, o.kind, o.name, stamp(o.at), canon(o.value)) for o in journal.outcomes()]
+        assert sorted(held) == sorted(known)
+        replay(recorded, journal)  # and going on from there gives the whole day
+        assert journal.digest() == DIGEST
+
+
+def test_a_decision_at_the_very_end_of_the_day_is_recorded(day):
+    last = {"at": "2026-01-06T06:00:00Z", "agent": "news", "asset": "BTC-USD", "answer": {"event": False}}
+    with (day / "decisions.jsonl").open("a", encoding="utf-8", newline="\n") as decisions:
+        decisions.write(json.dumps(last) + "\n")
+    with Journal() as journal:
+        done = replay(load_day(day), journal)
+        assert (journal.counts()["decisions"], done.decisions) == (49, 49)
+        assert done.waiting == 8 + 2  # its return and its event
+
+
+@pytest.mark.parametrize(
+    "name, wrong",
+    [
+        ("prices.csv", "Prices.csv"),
+        ("fills.jsonl", "fill.jsonl"),
+        ("labels.jsonl", "labels.json"),
+        ("day.yaml", "day.yml"),
+        ("items.jsonl", "ITEMS.JSONL"),
+        ("decisions.jsonl", "decisions (1).jsonl"),
+    ],
+)
+def test_a_file_whose_name_is_nearly_right_is_refused_and_not_left_out(day, name, wrong):
+    # A disk that takes Prices.csv for prices.csv (macOS, Windows) would read it, and Linux would not.
+    (day / name).rename(day / wrong)
+    problem = refused(day)
+    assert problem.source.name == wrong and name in str(problem)
+
+
+def test_other_files_in_the_folder_are_left_alone(day):
+    for name in ("README.md", "notes.txt", ".DS_Store", "prices.csv.bak", "Thumbs.db"):
+        (day / name).write_text("not part of the day\n", encoding="utf-8")
+    (day / "older").mkdir()
+    with Journal() as journal:
+        replay(load_day(day), journal)
+        assert journal.digest() == DIGEST
+    (day / "export.csv").write_text("a,b\n", encoding="utf-8")
+    problem = refused(day)
+    assert problem.source.name == "export.csv" and "not a file of a recorded day" in str(problem)
+
+
+def part(day: Path, folder: Path, start: str, end: str) -> Path:
+    """A folder with the part of the sample day from `start` to `end`, and no record from outside it."""
+    folder.mkdir()
+    text = (day / "day.yaml").read_text(encoding="utf-8")
+    for old, new in (
+        ('start: "2026-01-05T00:00:00Z"', f'start: "{start}"'),
+        ('end: "2026-01-06T06:00:00Z"', f'end: "{end}"'),
+    ):
+        assert old in text
+        text = text.replace(old, new)
+    (folder / "day.yaml").write_text(text, encoding="utf-8", newline="\n")
+    for name in ("decisions.jsonl", "items.jsonl", "fills.jsonl", "labels.jsonl"):
+        lines = (day / name).read_text(encoding="utf-8").splitlines()
+        kept = [line for line in lines if utc(start) <= utc(json.loads(line)["at"]) <= utc(end)]
+        (folder / name).write_text("".join(f"{line}\n" for line in kept), encoding="utf-8", newline="\n")
+    head, *rows = (day / "prices.csv").read_text(encoding="utf-8").splitlines()
+    kept = [row for row in rows if utc(start) <= utc(row.split(",")[1]) <= utc(end)]
+    (folder / "prices.csv").write_text("".join(f"{row}\n" for row in [head, *kept]), encoding="utf-8", newline="\n")
+    return folder
+
+
+@pytest.mark.parametrize("morning_first", [True, False])
+def test_one_journal_takes_one_part_of_a_day_after_another(day, tmp_path, morning_first):
+    noon = "2026-01-05T12:00:00Z"
+    morning = part(day, tmp_path / "morning", "2026-01-05T00:00:00Z", noon)
+    rest = part(day, tmp_path / "rest", noon, "2026-01-06T06:00:00Z")
+    with Journal() as journal:
+        for folder in (morning, rest) if morning_first else (rest, morning):
+            done = replay(load_day(folder), journal)
+            assert done.differs == ()
+            if morning_first:
+                assert done.without == ()  # each part judges its own decisions, and no other's
+        # Everything is there but what neither part can know: an outcome of a morning decision
+        # that is measured after noon. The morning's prices and items end at noon, and the
+        # rest of the day's begin there.
+        want = [
+            (line["id"], outcome["kind"], outcome["name"], outcome["at"], canon(outcome["value"]))
+            for line in golden()
+            for outcome in line["outcomes"]
+            if not (
+                outcome["kind"] in ("return", "event")
+                and utc(line["at"]) < utc(noon)
+                and utc(outcome["at"]) > utc(noon)
+            )
+            and (morning_first or outcome["name"] != "review")  # known in the evening, about a morning decision
+        ]
+        held = [(o.decision, o.kind, o.name, stamp(o.at), canon(o.value)) for o in journal.outcomes()]
+        assert sorted(held) == sorted(want) and 40 < len(want) < 84
+        assert [d.id for d in journal.decisions()] == [line["id"] for line in golden()]
+        # A folder that covers both parts fills in the rest.
+        whole = replay(load_day(day), journal)
+        assert (whole.decisions, whole.outcomes, whole.differs) == (0, 84 - len(want), ())
+        assert journal.digest() == DIGEST
+
+
+def small_day(folder: Path, start: str, end: str, decided_at: str, items: str = "") -> Path:
+    folder.mkdir()
+    rule = "events: [{name: confirmed, horizon: 4h, sources: [exchange_notice]}]"
+    (folder / "day.yaml").write_text(f'start: "{start}"\nend: "{end}"\n{rule}\n', encoding="utf-8")
+    decision = {"at": decided_at, "agent": "news", "asset": "BTC-USD", "answer": {"event": True}}
+    (folder / "decisions.jsonl").write_text(json.dumps(decision) + "\n", encoding="utf-8")
+    (folder / "items.jsonl").write_text(items, encoding="utf-8")
+    return folder
+
+
+def test_the_next_day_does_not_contradict_the_day_before(tmp_path, capsys):
+    notice = {"id": "n-1", "at": "2026-01-05T09:30:00Z", "source": "exchange_notice", "asset": "BTC-USD"}
+    monday = small_day(tmp_path / "mon", "2026-01-05T00:00:00Z", "2026-01-06T00:00:00Z", "2026-01-05T08:00:00Z")
+    (monday / "items.jsonl").write_text(json.dumps(notice) + "\n", encoding="utf-8")
+    tuesday = small_day(tmp_path / "tue", "2026-01-06T00:00:00Z", "2026-01-07T00:00:00Z", "2026-01-06T08:00:00Z")
+    late = small_day(tmp_path / "late", "2026-01-05T00:00:00Z", "2026-01-06T00:00:00Z", "2026-01-05T22:00:00Z")
+    journal = tmp_path / "week.sqlite"
+    digests = []
+    for order in ((monday, late, tuesday), (tuesday, late, monday)):
+        journal.unlink(missing_ok=True)
+        for folder in order:
+            assert main(["replay", str(folder), "--journal", str(journal)]) == 0
+            assert "kept as recorded" not in capsys.readouterr().out
+        with Journal(journal, create=False) as held:
+            confirmed = {stamp(d.at): o.value["confirmed"] for d in held.decisions() for o in held.outcomes(d.id)}
+            # Monday's notice confirmed Monday's call; Tuesday's had none. The call at 22:00 is
+            # judged by no folder: its four hours run past the end of the one that holds it.
+            assert confirmed == {"2026-01-05T08:00:00Z": True, "2026-01-06T08:00:00Z": False}
+            digests.append(held.digest())
+    assert digests[0] == digests[1]
+
+
+def test_journal_does_not_write_into_a_file_it_was_asked_to_read(tmp_path, capsys):
+    empty = tmp_path / "notes.txt"
+    empty.touch()
+    assert main(["journal", str(empty)]) == 2
+    assert "not a milli-agents journal" in capsys.readouterr().err
+    assert empty.read_bytes() == b""
+
+
+def test_the_digest_printed_is_the_hash_of_the_file_exported(day, tmp_path, capsys):
+    journal, lines = tmp_path / "j.sqlite", tmp_path / "lines.jsonl"
+    assert main(["replay", str(day), "--journal", str(journal)]) == 0
+    capsys.readouterr()
+    assert main(["journal", str(journal), "--export", str(lines)]) == 0
+    assert "digest: sha256:" + hashlib.sha256(lines.read_bytes()).hexdigest() in capsys.readouterr().out

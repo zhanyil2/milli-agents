@@ -49,8 +49,8 @@ events:                              # what counts as a confirmed event: the use
 """
 
 
-def _at(hour: int, minute: int = 0, second: int = 0) -> datetime:
-    return START + timedelta(hours=hour, minutes=minute, seconds=second)
+def _at(hour: int, minute: int = 0, second: int = 0, micro: int = 0) -> datetime:
+    return START + timedelta(hours=hour, minutes=minute, seconds=second, microseconds=micro)
 
 
 def _dollars(cents: int) -> str:
@@ -76,7 +76,7 @@ def _mood(change_bps: int, band: int) -> str:
 
 
 def _lines(records: list[dict]) -> str:
-    return "".join(json.dumps(record, sort_keys=True) + "\n" for record in records)
+    return "".join(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n" for record in records)
 
 
 def files() -> dict[str, str]:
@@ -138,7 +138,7 @@ def files() -> dict[str, str]:
                     {
                         "id": f"f-{len(fills) + 1:03d}",
                         "decision": decision_id("trader", asset, _at(hour)),
-                        "at": stamp(_at(hour, second=1 + 2 * part)),
+                        "at": stamp(_at(hour, second=1 + 2 * part, micro=250_000 * part)),
                         "quantity": way * thousandths / 1000,
                         "price": price_cents / 100,
                         "fee": fee_millionths / 1_000_000,
@@ -161,7 +161,7 @@ def files() -> dict[str, str]:
     labels.append(
         {
             "name": "review",
-            "value": "kept",
+            "value": {"verdict": "kept", "by": "Zo\u00eb"},
             "at": stamp(_at(24)),
             "decision": decision_id("trader", "BTC-USD", _at(0)),
         }

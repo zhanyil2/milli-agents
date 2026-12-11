@@ -19,21 +19,29 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import AGENT_NAME, AGENT_NAME_RULE, _At, _plain
+from .config import AGENT_NAME, AGENT_NAME_RULE, _agent_name, _At, _plain
 
 KINDS = ("return", "fill", "label", "event")
 _FORMAT = 1  # of the file; a later one will know how to read this one
 _APPLICATION_ID = 0x4D4C4A31  # "MLJ1": how a journal is told from another SQLite file
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MICROSECOND = timedelta(microseconds=1)
+_NEW = (frozenset(), 0, 0)  # the state of a file that holds nothing yet
+# A time is read by this pattern and not by `datetime.fromisoformat`, which reads some
+# spellings differently from one version of Python to the next.
+_TIME = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(Z|[+-][0-9]{2}:[0-9]{2})?)?"
+)
 _SCHEMA = """
 CREATE TABLE decisions (
     id TEXT PRIMARY KEY, at INTEGER NOT NULL, agent TEXT NOT NULL, asset TEXT NOT NULL,
@@ -66,10 +74,7 @@ def utc(value: Any) -> datetime:
     """A moment as UTC, from a time that carries its zone or from text such as
     `2026-01-05T04:00:00Z`. Raises ValueError for anything else."""
     if isinstance(value, str):
-        try:
-            value = datetime.fromisoformat(value)
-        except ValueError:
-            value = None
+        value = _written_time(value)
     if not isinstance(value, datetime):
         raise ValueError("is not a time: write it like 2026-01-05T04:00:00Z")
     if value.tzinfo is None or value.utcoffset() is None:
@@ -78,6 +83,31 @@ def utc(value: Any) -> datetime:
         return value.astimezone(UTC)
     except OverflowError:
         raise ValueError("is not a time: in UTC it falls outside the years 1 to 9999") from None
+
+
+def _written_time(text: str) -> datetime | None:
+    """The time that `text` writes, with its zone if it gives one, or None when it writes none."""
+    match = _TIME.fullmatch(text)
+    if not match:
+        return None
+    year, month, day, hour, minute, second, fraction, zone = match.groups()
+    if fraction is not None and len(fraction) > 6:
+        # Cut short, two moments could become one, and two decisions with them.
+        raise ValueError("has more than 6 digits after the seconds: a journal keeps times to the microsecond")
+    if zone in (None, "Z"):
+        offset = UTC if zone else None
+    else:
+        hours, minutes = int(zone[1:3]), int(zone[4:6])
+        if hours > 23 or minutes > 59:
+            return None
+        offset = timezone(timedelta(hours=hours, minutes=minutes) * (-1 if zone[0] == "-" else 1))
+    try:
+        micros = int((fraction or "").ljust(6, "0"))
+        return datetime(
+            int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0), micros, offset
+        )
+    except ValueError:
+        return None
 
 
 def stamp(moment: datetime) -> str:
@@ -100,6 +130,11 @@ def from_micro(microseconds: int) -> datetime:
 def canon(value: Any) -> str:
     """A value as text, written one way: names in order, no spaces, ASCII only."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def digest_of(lines: str) -> str:
+    """`sha256:` and the hash of a journal's export."""
+    return "sha256:" + hashlib.sha256(lines.encode("ascii")).hexdigest()
 
 
 def decision_id(agent: str, asset: str, at: datetime | str) -> str:
@@ -146,12 +181,18 @@ def data(value: Any, field: str, required: bool = False) -> Any:
         _plain(value)
     except _At as wrong:
         raise Refused(".".join((field, *wrong.path)), wrong.message) from None
+    try:
+        canon(value)
+    except ValueError:  # Python writes no whole number of more than 4300 digits
+        raise Refused(field, "holds a whole number too long to write") from None
     return value
 
 
 def number(value: Any, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise Refused(field, f"must be a number, not {type(value).__name__}")
+    if isinstance(value, int) and abs(value) > 2**53:
+        raise Refused(field, "cannot be kept exactly: a whole number may be at most 2^53 either way")
     if not math.isfinite(value):
         raise Refused(field, "must be a finite number")
     return float(value)
@@ -178,6 +219,10 @@ class Decision:
         put(self, "at", moment(self.at, "at"))
         if not isinstance(self.agent, str) or not AGENT_NAME.fullmatch(self.agent):
             raise Refused("agent", AGENT_NAME_RULE)
+        try:
+            _agent_name(self.agent)  # the configuration refuses the same names
+        except ValueError as error:
+            raise Refused("agent", str(error)) from None
         line(self.asset, "asset", 64, empty=True)
         line(self.version, "version", 200, empty=True)
         data(self.answer, "answer", required=True)
@@ -221,36 +266,44 @@ class Outcome:
 class Journal:
     """A journal in one SQLite file, or in memory when no path is given.
 
-    A file that does not exist is created, unless `create` is false. Use it in a `with`
-    block, or call `close()`: Windows keeps a file locked while it is open."""
+    A file that does not exist is created, unless `create` is false. `wait` is how many
+    seconds to wait for another program that is writing the same file. Use it in a `with`
+    block, or call `close()`: Windows keeps a file locked while it is open.
 
-    def __init__(self, path: str | Path | None = None, create: bool = True):
+    Every refusal is a `JournalError` that names the file: a file that is not a journal,
+    one that cannot be read or written, one that another program changed."""
+
+    def __init__(self, path: str | Path | None = None, create: bool = True, wait: float = 5.0):
         self.path = Path(path) if path is not None else None
-        name = str(self.path) if self.path is not None else "The journal"
-        if self.path is not None and not create and not self.path.is_file():
-            raise JournalError(f"{name}: the file was not found")
+        self._name = name = str(self.path) if self.path is not None else "The journal"
         try:
-            self._db = sqlite3.connect(str(self.path) if self.path is not None else ":memory:", isolation_level=None)
-        except sqlite3.Error as error:
+            if self.path is not None and not create and not self.path.is_file():
+                raise JournalError(f"{name}: the file was not found")
+            # By its whole path: SQLite takes some names, such as ":memory:", to mean no file at all.
+            where = str(self.path.absolute()) if self.path is not None else ":memory:"
+            self._db = sqlite3.connect(where, isolation_level=None, timeout=wait)
+        except OSError as error:
+            raise JournalError(f"{name} cannot be opened ({error.strerror or type(error).__name__})") from None
+        except (sqlite3.Error, ValueError) as error:
             raise JournalError(f"{name} cannot be opened ({error})") from None
         try:
-            tables = {row[0] for row in self._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            application = self._db.execute("PRAGMA application_id").fetchone()[0]
-            written_as = self._db.execute("PRAGMA user_version").fetchone()[0]
-            if not tables and not application and not written_as:
+            if self._state() == _NEW:
+                if self.path is not None and not create:
+                    raise JournalError(f"{name} is not a milli-agents journal: the file is empty")
                 with self._writing():
-                    for statement in _SCHEMA.split(";"):
-                        self._db.execute(statement)
-                    self._db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
-                    self._db.execute(f"PRAGMA user_version = {_FORMAT}")
-            elif application != _APPLICATION_ID or not {"decisions", "outcomes"} <= tables:
+                    if self._state() == _NEW:  # and no other program has made it meanwhile
+                        for statement in _SCHEMA.split(";"):
+                            self._db.execute(statement)
+                        self._db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
+                        self._db.execute(f"PRAGMA user_version = {_FORMAT}")
+            tables, application, written_as = self._state()
+            if application != _APPLICATION_ID or not {"decisions", "outcomes"} <= tables:
                 raise JournalError(f"{name} is not a milli-agents journal")
-            elif written_as > _FORMAT:
+            if written_as > _FORMAT:
                 raise JournalError(
                     f"{name} was written by a newer milli-agents "
                     f"(journal format {written_as}, and this one reads up to {_FORMAT})"
                 )
-            self._db.execute("PRAGMA foreign_keys = ON")
         except sqlite3.OperationalError as error:
             self._db.close()
             raise JournalError(f"{name} cannot be opened ({error})") from None
@@ -270,23 +323,60 @@ class Journal:
     def close(self) -> None:
         self._db.close()
 
+    def _state(self) -> tuple[frozenset[str], int, int]:
+        """The file's tables, the mark that says whose file it is, and the format it was written in."""
+        tables = frozenset(row[0] for row in self._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'"))
+        application = self._db.execute("PRAGMA application_id").fetchone()[0]
+        return tables, application, self._db.execute("PRAGMA user_version").fetchone()[0]
+
+    @contextmanager
+    def _reading(self) -> Iterator[None]:
+        """What SQLite cannot read inside is refused under the journal's name."""
+        try:
+            yield
+        except sqlite3.Error as error:
+            raise JournalError(f"{self._name} cannot be read ({error})") from None
+
     @contextmanager
     def _writing(self) -> Iterator[None]:
         """All of what is written inside, or none of it."""
-        self._db.execute("BEGIN IMMEDIATE")
         try:
-            yield
-        except BaseException:
-            self._db.execute("ROLLBACK")
-            raise
-        self._db.execute("COMMIT")
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+        except sqlite3.Error as error:
+            raise JournalError(f"{self._name} cannot be written ({error})") from None
+
+    @contextmanager
+    def reading(self) -> Iterator[None]:
+        """What is read inside is one state of the journal, whatever another program writes
+        meanwhile. Nothing can be written inside."""
+        with self._reading():
+            if self._db.in_transaction:
+                yield
+                return
+            self._db.execute("BEGIN")
+            try:
+                yield
+            finally:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+
+    def _unreadable(self, what: str) -> JournalError:
+        return JournalError(f"{self._name} cannot be read: it holds {what} that a journal would not have written")
 
     # ------------------------------------------------------------ decisions
 
-    def record(self, decision: Decision) -> bool:
-        """Record a decision. True when it is new, false when the journal already holds it.
-        Raises `JournalError` when the journal holds another decision in its place."""
-        row = (
+    _DECISION = "SELECT at, agent, asset, version, answer, position, seen FROM decisions"
+
+    @staticmethod
+    def _row(decision: Decision) -> tuple:
+        return (
             micro(decision.at),
             decision.agent,
             decision.asset,
@@ -295,43 +385,57 @@ class Journal:
             None if decision.position is None else canon(decision.position),
             None if decision.seen is None else canon(decision.seen),
         )
+
+    def _decision(self, row: tuple) -> Decision:
+        try:
+            at, agent, asset, version, answer, position, seen = row
+            return Decision(
+                at=from_micro(at),
+                agent=agent,
+                asset=asset,
+                version=version,
+                answer=json.loads(answer),
+                position=None if position is None else json.loads(position),
+                seen=None if seen is None else json.loads(seen),
+            )
+        except (ValueError, TypeError, OverflowError):
+            raise self._unreadable("a decision") from None
+
+    def holds(self, decision: Decision) -> bool:
+        """Whether the journal holds this decision. Raises `JournalError` when it holds
+        another decision in its place. Nothing is written."""
+        with self._reading():
+            held = self._db.execute(f"{self._DECISION} WHERE id = ?", (decision.id,)).fetchone()
+        if held is not None and tuple(held) != self._row(decision):
+            raise JournalError(
+                f"{decision}: the journal already holds a decision for this agent, asset and time, "
+                "and it is not this one. A journal is never rewritten"
+            )
+        return held is not None
+
+    def record(self, decision: Decision) -> bool:
+        """Record a decision. True when it is new, false when the journal already holds it.
+        Raises `JournalError` when the journal holds another decision in its place."""
+        if self.holds(decision):
+            return False  # with nothing written, so that a journal that may only be read takes it
         with self._writing():
-            held = self._db.execute(
-                "SELECT at, agent, asset, version, answer, position, seen FROM decisions WHERE id = ?", (decision.id,)
-            ).fetchone()
-            if held is None:
-                self._db.execute("INSERT INTO decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (decision.id, *row))
-                return True
-            if tuple(held) != row:
-                raise JournalError(
-                    f"{decision}: the journal already holds a decision for this agent, asset and time, "
-                    "and it is not this one. A journal is never rewritten"
-                )
-            return False
-
-    _DECISION = "SELECT at, agent, asset, version, answer, position, seen FROM decisions"
-
-    @staticmethod
-    def _decision(row: tuple) -> Decision:
-        at, agent, asset, version, answer, position, seen = row
-        return Decision(
-            at=from_micro(at),
-            agent=agent,
-            asset=asset,
-            version=version,
-            answer=json.loads(answer),
-            position=None if position is None else json.loads(position),
-            seen=None if seen is None else json.loads(seen),
-        )
+            if self.holds(decision):  # another program recorded it meanwhile
+                return False
+            self._db.execute(
+                "INSERT INTO decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (decision.id, *self._row(decision))
+            )
+        return True
 
     def decisions(self, agent: str | None = None) -> list[Decision]:
         """Every decision, or one agent's, in order of time, then agent, then asset."""
         where, given = ("WHERE agent = ?", (agent,)) if agent is not None else ("", ())
-        rows = self._db.execute(f"{self._DECISION} {where} ORDER BY at, agent, asset", given)
+        with self._reading():
+            rows = self._db.execute(f"{self._DECISION} {where} ORDER BY at, agent, asset", given).fetchall()
         return [self._decision(row) for row in rows]
 
     def get(self, decision_id: str) -> Decision | None:
-        row = self._db.execute(f"{self._DECISION} WHERE id = ?", (decision_id,)).fetchone()
+        with self._reading():
+            row = self._db.execute(f"{self._DECISION} WHERE id = ?", (decision_id,)).fetchone()
         return None if row is None else self._decision(row)
 
     # ------------------------------------------------------------- outcomes
@@ -365,8 +469,12 @@ class Journal:
                     self._db.execute("INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)", (*key, *row))
                     new += 1
                 elif tuple(was) != row:
+                    try:
+                        when = stamp(from_micro(was[0]))
+                    except (TypeError, OverflowError):
+                        raise self._unreadable("an outcome") from None
                     raise JournalError(
-                        f"{about} is already recorded as {was[1]} at {stamp(from_micro(was[0]))}, "
+                        f"{about} is already recorded as {was[1]} at {when}, "
                         f"and not as {row[1]} at {stamp(outcome.at)}. An outcome is never rewritten"
                     )
         return new
@@ -377,17 +485,29 @@ class Journal:
         asked = {"o.decision": decision, "o.kind": kind, "o.name": name}
         wanted = {column: value for column, value in asked.items() if value is not None}
         where = f"WHERE {' AND '.join(f'{column} = ?' for column in wanted)}" if wanted else ""
-        rows = self._db.execute(
-            "SELECT o.decision, o.kind, o.name, o.at, o.value FROM outcomes o JOIN decisions d ON d.id = o.decision "
-            f"{where} ORDER BY d.at, d.agent, d.asset, o.kind, o.name",
-            tuple(wanted.values()),
-        )
-        return [Outcome(of, sort, called, from_micro(at), json.loads(value)) for of, sort, called, at, value in rows]
+        with self._reading():
+            rows = self._db.execute(
+                "SELECT o.decision, o.kind, o.name, o.at, o.value FROM outcomes o "
+                f"JOIN decisions d ON d.id = o.decision {where} ORDER BY d.at, d.agent, d.asset, o.kind, o.name",
+                tuple(wanted.values()),
+            ).fetchall()
+        try:
+            return [
+                Outcome(of, sort, called, from_micro(at), json.loads(value)) for of, sort, called, at, value in rows
+            ]
+        except (ValueError, TypeError, OverflowError):
+            raise self._unreadable("an outcome") from None
+
+    def names(self, kind: str) -> list[str]:
+        """The names that the outcomes of one kind go by: the horizons of the returns, say."""
+        with self._reading():
+            return [row[0] for row in self._db.execute("SELECT DISTINCT name FROM outcomes WHERE kind = ?", (kind,))]
 
     def counts(self) -> dict[str, int]:
         """How many decisions the journal holds, and how many outcomes of each kind."""
-        by_kind = dict(self._db.execute("SELECT kind, COUNT(*) FROM outcomes GROUP BY kind"))
-        decisions = self._db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+        with self._reading():
+            by_kind = dict(self._db.execute("SELECT kind, COUNT(*) FROM outcomes GROUP BY kind"))
+            decisions = self._db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
         return {"decisions": decisions, **{kind: by_kind.get(kind, 0) for kind in KINDS}}
 
     # --------------------------------------------------------------- export
@@ -395,13 +515,15 @@ class Journal:
     def export(self) -> str:
         """The journal as lines of JSON, one for each decision with its outcomes, written one
         way only. What an agent was shown is given by its hash."""
+        with self.reading():
+            outcomes, decisions = self.outcomes(), self.decisions()
         joined: dict[str, list[dict]] = {}
-        for outcome in self.outcomes():
+        for outcome in outcomes:
             joined.setdefault(outcome.decision, []).append(
                 {"kind": outcome.kind, "name": outcome.name, "at": stamp(outcome.at), "value": outcome.value}
             )
         lines = []
-        for decision in self.decisions():
+        for decision in decisions:
             shown = None if decision.seen is None else hashlib.sha256(canon(decision.seen).encode("ascii")).hexdigest()
             lines.append(
                 canon(
@@ -422,4 +544,4 @@ class Journal:
 
     def digest(self) -> str:
         """`sha256:` and the hash of `export()`: the same on every machine that holds this journal."""
-        return "sha256:" + hashlib.sha256(self.export().encode("ascii")).hexdigest()
+        return digest_of(self.export())

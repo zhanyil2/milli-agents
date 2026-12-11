@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, dump_yaml, load_config
-from .journal import KINDS, Journal, JournalError, stamp
+from .journal import KINDS, Journal, JournalError, digest_of, stamp
 from .replay import load_day, replay, sample_day
 
 SAMPLE = ("milli-agents.yaml", "my_rl/policy.py")
@@ -134,7 +134,8 @@ def _replay(args: argparse.Namespace) -> int:
     recorded = load_day(args.folder) if args.folder is not None else sample_day()
     with Journal(args.journal) as journal:
         done = replay(recorded, journal)
-        counts, digest = journal.counts(), journal.digest()
+        with journal.reading():
+            counts, digest = journal.counts(), journal.digest()
     print(f"Replayed {recorded.name}, {stamp(recorded.day.start)} to {stamp(recorded.day.end)}.")
     _counts(counts)
     print(f"  new this time: {done.decisions} decisions, {done.outcomes} outcomes")
@@ -155,8 +156,11 @@ def _replay(args: argparse.Namespace) -> int:
 
 
 def _journal(args: argparse.Namespace) -> int:
-    with Journal(args.file, create=False) as journal:
-        counts, digest, lines = journal.counts(), journal.digest(), journal.export()
+    # Read as one state, so that the digest printed is the hash of the lines written even
+    # while another program is adding to the journal.
+    with Journal(args.file, create=False) as journal, journal.reading():
+        counts, lines = journal.counts(), journal.export()
+    digest = digest_of(lines)
     if args.export is not None:
         # Written here, not printed for the shell to redirect: Windows would turn each line
         # end into two characters, and the file's hash would no longer be the digest.
