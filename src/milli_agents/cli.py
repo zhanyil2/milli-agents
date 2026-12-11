@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from importlib import resources
 from pathlib import Path
@@ -133,6 +134,9 @@ def _data(args: argparse.Namespace) -> int:
     else:
         sample = resources.files("milli_agents") / "templates" / SAMPLE[0]
         config, folder, named = load_config(sample), None, "the sample configuration"
+    if args.start is not None and args.end is not None and args.end < args.start:
+        print(f"milli-agents data: --end, {stamp(args.end)}, is before --start, {stamp(args.start)}", file=sys.stderr)
+        return 2
     sources = open_sources(config, folder)
     if not sources:
         print(f"{named} names no data: it has no data section.")
@@ -140,7 +144,7 @@ def _data(args: argparse.Namespace) -> int:
     print(f"Data of {named}.")
     for name, source in sources.items():
         bars, items = source.bars(args.start, args.end), source.items(args.start, args.end)
-        print(f"  {name} ({source.settings.adapter})")
+        print(f"  {name} ({source.adapter})")
         print(f"    terms: {source.terms.line()}")
         print(f"    bars: {_stretch(bars)}")
         print(f"    items: {_stretch(items)}")
@@ -256,7 +260,22 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
-        return args.run(args)
+        done = args.run(args)
+        sys.stdout.flush()  # here, where a full disk or a closed pipe can still be said in words
+        return done
     except (ConfigError, JournalError, DataError) as refused:
         print(refused, file=sys.stderr)
         return 2
+    except OSError as error:
+        if error.filename is not None:  # a file, not the output: nothing this command expects
+            raise
+        # The output could not be written: a full disk, or a pipe whose reader has gone. What
+        # is still waiting to be written goes nowhere, so that leaving says nothing more.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        if not isinstance(error, BrokenPipeError):
+            said = error.strerror or type(error).__name__
+            print(f"milli-agents: its output could not be written ({said})", file=sys.stderr)
+        return 1

@@ -4,8 +4,8 @@ Nothing here is market data. It is what the sample runs on, and something to tes
 against: with `notes`, the price is pushed the way a note said in a known share of cases,
 so there is something to learn and it is known how much.
 
-Every number is worked with whole numbers, in millionths of a unit, and chance comes from
-SHA-256 of the seed and of what is drawn. So the same settings give the same bytes on every
+Every number is worked with whole numbers, a price in millionths of a millionth of a unit,
+and chance comes from SHA-256 of the seed and of what is drawn. So the same settings give the same bytes on every
 system, an asset's path does not depend on the other assets or on how long the data runs,
 and nothing known at a moment depends on anything drawn for a later one.
 """
@@ -22,6 +22,7 @@ from ..journal import utc
 from . import Bar, NewsItem, Source, Terms, adapter, known
 
 _MILLIONTHS = 1_000_000
+_FINE = 10**12  # a price is carried in millionths of a millionth, so that a small one still moves
 
 
 def _draw(seed: int, *what: Any) -> int:
@@ -33,6 +34,19 @@ def _draw(seed: int, *what: Any) -> int:
 def _whole(value: float, times: int) -> int:
     """`value` times `times` as a whole number, worked on the number as it is written."""
     return int(Fraction(repr(value)) * times)
+
+
+def _moved(price: int, move: int) -> int:
+    """`price` after a move of `move` millionths, to the nearest whole number. Down undoes
+    up: up by a tenth is times 1.1 and down by a tenth is divided by 1.1. So a price that is
+    moved up as often and as far as down is, over many bars, as likely to end above where it
+    began as below; taking a tenth off instead would pull it down a little with every pair
+    of moves. No move is as much as a half, so a price of 1 or more stays 1 or more."""
+    if move >= 0:
+        times, by = _MILLIONTHS + move, _MILLIONTHS
+    else:
+        times, by = _MILLIONTHS, _MILLIONTHS - move
+    return (2 * price * times + by) // (2 * by)
 
 
 @adapter("synthetic")
@@ -67,7 +81,7 @@ class Synthetic(Source):
         bars: list[Bar] = []
         items: list[NewsItem] = []
         for asset, first in s.assets.items():
-            price = _whole(first, _MILLIONTHS)
+            price = _whole(first, _FINE)
             for n in range(s.bars):
                 move = _draw(s.seed, asset, n, "move") % (2 * swing + 1) - swing
                 if notes is not None:
@@ -92,19 +106,19 @@ class Synthetic(Source):
                     if since < lasts:
                         comes_true = _draw(s.seed, asset, note, "right") % _MILLIONTHS < right
                         move += push if up == comes_true else -push
-                closed = max(1, price * (_MILLIONTHS + move) // _MILLIONTHS)
+                closed = _moved(price, move)
                 top, bottom = max(price, closed), min(price, closed)
                 high = top + top * (_draw(s.seed, asset, n, "high") % (swing // 2 + 1)) // _MILLIONTHS
-                low = max(1, bottom - bottom * (_draw(s.seed, asset, n, "low") % (swing // 2 + 1)) // _MILLIONTHS)
+                low = bottom - bottom * (_draw(s.seed, asset, n, "low") % (swing // 2 + 1)) // _MILLIONTHS
                 bars.append(
                     Bar(
                         asset=asset,
                         at=begins + (n + 1) * bar,
-                        close=closed / _MILLIONTHS,
+                        close=closed / _FINE,
                         start=begins + n * bar,
-                        open=price / _MILLIONTHS,
-                        high=high / _MILLIONTHS,
-                        low=low / _MILLIONTHS,
+                        open=price / _FINE,
+                        high=high / _FINE,
+                        low=low / _FINE,
                         volume=float(100 + _draw(s.seed, asset, n, "volume") % 900),
                     )
                 )

@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import ipaddress
 import math
 import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import timedelta
+from fractions import Fraction
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -55,7 +57,24 @@ _WINDOWS_DEVICES = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
 SOURCE_NAME_RULE = "a source's name is lower-case letters, digits and _, starts with a letter, at most 32 long"
-ADAPTER_NAMES = ("synthetic", "file", "api")  # where data comes from: `milli_agents.sources` has one adapter for each
+# The bars each exchange has: their length in seconds, and the exchange's word for it.
+EXCHANGE_BARS: dict[str, dict[int, Any]] = {
+    "binance": {60: "1m", 180: "3m", 300: "5m", 900: "15m", 1800: "30m", 3600: "1h", 7200: "2h", 14400: "4h"}
+    | {21600: "6h", 28800: "8h", 43200: "12h", 86400: "1d", 259200: "3d", 604800: "1w"},
+    "bybit": {60: "1", 180: "3", 300: "5", 900: "15", 1800: "30", 3600: "60", 7200: "120", 14400: "240"}
+    | {21600: "360", 43200: "720", 86400: "D", 604800: "W"},
+    "coinbase": {60: 60, 300: 300, 900: 900, 3600: 3600, 21600: 21600, 86400: 86400},
+    "kraken": {60: 1, 300: 5, 900: 15, 1800: 30, 3600: 60, 14400: 240, 86400: 1440, 604800: 10080, 1296000: 21600},
+    # OKX opens its bars of six hours and more by the clock of UTC+8, or of UTC where the word ends in utc.
+    "okx": {60: "1m", 180: "3m", 300: "5m", 900: "15m", 1800: "30m", 3600: "1H", 7200: "2H", 14400: "4H"}
+    | {21600: "6Hutc", 43200: "12Hutc", 86400: "1Dutc", 172800: "2Dutc", 259200: "3Dutc", 604800: "1Wutc"},
+}
+EXCHANGE_NAMES = {"binance": "Binance", "bybit": "Bybit", "coinbase": "Coinbase", "kraken": "Kraken", "okx": "OKX"}
+# Where data comes from: `milli_agents.sources` has one adapter for each.
+ADAPTER_NAMES = ("synthetic", "file", "api", *EXCHANGE_BARS)
+# A market as an exchange writes it, in the letters and digits a request carries as they are.
+SYMBOL = re.compile(r"(?=.{1,40}$)[A-Za-z0-9]+(?:[-_.:/][A-Za-z0-9]+)*")
+OKX_SPOT = re.compile(r"[A-Za-z0-9]+-[A-Za-z0-9]+")  # at OKX a longer name is a swap, a future or an option
 BAR_COLUMNS = ("asset", "time", "open", "high", "low", "close", "volume")
 ITEM_COLUMNS = ("id", "time", "source", "asset", "title", "text")
 _UNIT_SECONDS = {"m": 60, "h": 3600, "d": 86400, "w": 604800}
@@ -70,8 +89,14 @@ def seconds(duration: str) -> int:
     return int(match[1]) * _UNIT_SECONDS[match[2]]
 
 
+LONGEST = "5200w"  # a bar, a delay, a step or a horizon: a hundred years
+
+
 def _duration(value: str) -> str:
-    seconds(value)
+    if not _DURATION.fullmatch(value):
+        seconds(value)  # which says how a duration is written
+    if len(value) > 12 or seconds(value) > seconds(LONGEST):
+        raise ValueError(f"is longer than {LONGEST}, which is a hundred years")
     return value
 
 
@@ -148,6 +173,8 @@ def _zone(value: str) -> str:
     from .journal import utc
 
     try:
+        if not re.fullmatch(r"Z|[+-][0-9]{2}(?::?[0-9]{2})?", value):
+            raise ValueError
         utc(f"2000-01-01T00:00:00{value}")
     except ValueError:
         raise ValueError("must be Z, or hours and minutes from UTC such as +00:00 or -05:00") from None
@@ -163,6 +190,8 @@ def _param(value: Any) -> Any:
 def _first_price(value: float) -> float:
     if value < 0.01:
         raise ValueError("must be at least 0.01")
+    if value > 1e12:
+        raise ValueError("must be at most 1e12")
     return value
 
 
@@ -357,6 +386,10 @@ class Notes(_Settings):
     lasts: Duration = "4h"
 
 
+MOST_MADE_UP = 1_000_000  # bars of all assets together that one made-up source makes
+_MOST_WANDER = 75 * 10**8  # where three typical wanders of a made-up price are a factor of e^15, up or down
+
+
 class SyntheticData(_Settings):
     """Made-up bars, and notes if asked for. The same seed gives the same data on every system."""
 
@@ -380,6 +413,12 @@ class SyntheticData(_Settings):
             utc(self.start) + timedelta(seconds=bar * self.bars)
         except OverflowError:
             raise _At(("bars",), "ends after the year 9999: start earlier, or make fewer or shorter bars") from None
+        if self.bars * len(self.assets) > MOST_MADE_UP:
+            raise _At(
+                ("bars",),
+                f"makes {self.bars * len(self.assets)} bars for {len(self.assets)} assets: "
+                f"at most {MOST_MADE_UP} are made up in all",
+            )
         if self.notes is not None:
             for name in ("every", "lasts"):
                 if seconds(getattr(self.notes, name)) % bar:
@@ -388,7 +427,37 @@ class SyntheticData(_Settings):
                 raise _At(
                     ("notes", "lasts"), f"is longer than every ({self.notes.every}): one push would run into the next"
                 )
+            # The push is spread over the bars it lasts, in hundredths of a basis point: less than one a bar is none.
+            if Fraction(repr(self.notes.move_bps)) * 100 < seconds(self.notes.lasts) // bar:
+                raise _At(
+                    ("notes", "move_bps"),
+                    f"is too small to move a price over {seconds(self.notes.lasts) // bar} bars: "
+                    "a push is at least a hundredth of a basis point a bar",
+                )
+        if self._wander(self.bars) > _MOST_WANDER:
+            fewest, most = 0, self.bars  # the most bars that stay within it lie between these
+            while most - fewest > 1:
+                middle = (fewest + most) // 2
+                fewest, most = (middle, most) if self._wander(middle) <= _MOST_WANDER else (fewest, middle)
+            moved = f"a swing of {self.swing_bps:g} basis points a bar"
+            if self.notes is not None:
+                moved += f" and a push of {self.notes.move_bps:g} every {self.notes.every}"
+            raise _At(
+                ("bars",),
+                f"is too many for {moved}: the price would wander too far to stay a price. "
+                f"Make at most {fewest} bars, or a smaller swing{'' if self.notes is None else ' or push'}",
+            )
         return self
+
+    def _wander(self, bars: int) -> Fraction:
+        """How far a made-up price wanders in so many bars: three times the square of what
+        is typical, in basis points. Each bar adds its chance move, and each note its push
+        one way or the other."""
+        wander = bars * Fraction(repr(self.swing_bps)) ** 2
+        if self.notes is not None:
+            notes = bars // (seconds(self.notes.every) // seconds(self.bar)) + 1
+            wander += 3 * notes * Fraction(repr(self.notes.move_bps)) ** 2
+        return wander
 
 
 class _Table(_Settings):
@@ -484,6 +553,29 @@ class Window(_Settings):
     start: Text | None = None  # the name of the parameter that carries the start
     end: Text | None = None
     written: Literal["iso", "seconds", "milliseconds"] = "iso"
+    most: Whole | None = Field(None, ge=1, le=100_000)  # bars the API gives at once: a longer stretch is asked in parts
+    pause: Number | None = Field(None, ge=0, le=60)  # seconds between two of those requests: 0.25 unless given
+
+
+# Headers that say how a request travels. A key sent under one of them would go astray, or not go at all.
+_OWN_HEADERS = frozenset(
+    "accept accept-encoding connection content-length content-type expect host keep-alive proxy-authorization "
+    "proxy-connection te trailer transfer-encoding upgrade user-agent via".split()
+)
+
+
+def _this_machine(host: str) -> bool:
+    """Whether `host` names this machine: localhost, or an address that never leaves it."""
+    host = host.removesuffix(".").lower()
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # An IPv4 address written as an IPv6 one is judged as the IPv4 address it is: by every
+    # version of Python alike, which they do not do by themselves.
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
 class ApiData(_Table):
@@ -517,6 +609,11 @@ class ApiData(_Table):
     @field_validator("url")
     @classmethod
     def _an_address(cls, url: str) -> str:
+        if not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+            raise ValueError(
+                "holds a space or a character that an address cannot carry: write it as the API's "
+                "documentation does, with %20 for a space"
+            )
         try:
             parts = urlsplit(url)
             host, _ = parts.hostname, parts.port
@@ -528,7 +625,7 @@ class ApiData(_Table):
             raise ValueError("must not hold a name or a password: put the key in an environment variable (key_env)")
         if parts.query or parts.fragment or "?" in url or "#" in url:
             raise ValueError("must end before any ? or #: write what follows a ? under params")
-        if parts.scheme == "http" and host not in ("localhost", "127.0.0.1", "::1"):
+        if parts.scheme == "http" and not _this_machine(host):
             raise ValueError("must start with https://: only an API on this machine may be read without it")
         return url
 
@@ -544,7 +641,8 @@ class ApiData(_Table):
 
     @model_validator(mode="after")
     def _key_is_sent_one_way(self) -> ApiData:
-        if self.key_env is None and (self.key_name is not None or "auth" in self.model_fields_set):
+        # `auth: bearer` is what a file written out with every default says, so it alone names no key.
+        if self.key_env is None and (self.key_name is not None or self.auth != "bearer"):
             raise _At(("key_env",), "is required: auth and key_name say how a key is sent, and no key is named")
         if self.key_env is not None and self.auth != "bearer" and self.key_name is None:
             raise _At(("key_name",), f"is required with auth: {self.auth}: the name the key is sent under")
@@ -552,19 +650,76 @@ class ApiData(_Table):
             raise _At(("key_name",), "is for auth: header or query; a bearer key is sent as Authorization: Bearer")
         if self.key_name is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", self.key_name):
             raise _At(("key_name",), "must be letters, digits, - and _ only")
+        if self.auth == "header" and self.key_name is not None and self.key_name.lower() in _OWN_HEADERS:
+            raise _At(
+                ("key_name",),
+                "is a header that every request carries for something else: "
+                "name the header your API reads its key from",
+            )
         window = {"start": self.window.start, "end": self.window.end}
         if window["end"] is not None and window["end"] == window["start"]:
             raise _At(("window", "end"), "is the same parameter as start")
         for name, parameter in window.items():
             if parameter is not None and parameter in self.params:
                 raise _At(("window", name), "is also under params: the stretch of time needs parameters of its own")
+        if self.window.most is not None and self.holds != "bars":
+            raise _At(("window", "most"), "is for bars: a source of items is asked for its stretch in one request")
+        if self.window.most is not None and (self.bar is None or self.window.start is None or self.window.end is None):
+            raise _At(
+                ("window", "most"),
+                "needs window.start, window.end and bar: a long stretch of bars is asked in parts of that many",
+            )
+        if self.window.pause is not None and self.window.most is None:
+            raise _At(("window", "pause"), "is the wait between the parts of a long stretch: it needs window.most")
         if self.auth == "query" and self.key_name is not None:
-            if self.key_name in self.params or self.key_name in window.values():
+            if self.key_name in self.params:
                 raise _At(("key_name",), "is also under params: the key needs a parameter of its own")
+            if self.key_name in window.values():
+                raise _At(("key_name",), "is also a parameter of window: the key needs a parameter of its own")
         return self
 
 
-DataSource = Annotated[SyntheticData | FileData | ApiData, Field(discriminator="adapter")]
+def _as_written(length: int) -> str:
+    """A bar's length in seconds as a duration: 3600 is 1h."""
+    for unit, size in (("w", 604800), ("d", 86400), ("h", 3600)):
+        if length % size == 0:
+            return f"{length // size}{unit}"
+    return f"{length // 60}m"
+
+
+class ExchangeData(_Settings):
+    """One market's candles from a named exchange's public API. No key is sent."""
+
+    adapter: Literal["binance", "bybit", "coinbase", "kraken", "okx"]
+    symbol: Text  # the market as the exchange writes it: BTCUSDT, BTC-USD, XBTUSD
+    bar: Duration  # how long a candle is: one of those the exchange has
+    asset: Asset | None = None  # what the system calls it; left out, the symbol
+    delay: Duration | None = None  # how long after a candle's close it was known to you
+
+    @field_validator("symbol")
+    @classmethod
+    def _as_an_exchange_writes_it(cls, symbol: str) -> str:
+        if not SYMBOL.fullmatch(symbol):
+            raise ValueError(
+                "must be the market as the exchange writes it, such as BTCUSDT or BTC-USD: letters and "
+                "digits, with a single . _ - / or : between them, at most 40 characters"
+            )
+        return symbol
+
+    @model_validator(mode="after")
+    def _a_bar_the_exchange_has(self) -> ExchangeData:
+        has = EXCHANGE_BARS[self.adapter]
+        if seconds(self.bar) not in has:
+            lengths = ", ".join(_as_written(length) for length in has)
+            raise _At(("bar",), f"{EXCHANGE_NAMES[self.adapter]} has no bars of {self.bar}: it has {lengths}")
+        if self.adapter == "okx" and not OKX_SPOT.fullmatch(self.symbol):
+            raise _At(
+                ("symbol",), "must be a spot market as OKX writes it, such as BTC-USDT: two names and a - between"
+            )
+        return self
+
+
+DataSource = Annotated[SyntheticData | FileData | ApiData | ExchangeData, Field(discriminator="adapter")]
 
 
 class Config(_Settings):
@@ -748,9 +903,12 @@ def file_text(path: Path) -> str:
     try:
         # Windows PowerShell's `>` writes UTF-16 with a byte-order mark, and Windows editors
         # and spreadsheets put a mark on a UTF-8 file. Neither mark is part of the text.
-        return raw.decode("utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig")
+        text = raw.decode("utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig")
     except UnicodeDecodeError:
         raise refuse("the file is not UTF-8 text: save it as UTF-8") from None
+    if text[:4096].count("\x00") * 8 > len(text[:4096]):  # UTF-16 without its mark, read as UTF-8
+        raise refuse("the file is not UTF-8 text (every other byte is empty, as in UTF-16): save it as UTF-8")
+    return text
 
 
 def load_config(path: str | Path) -> Config:
@@ -909,6 +1067,8 @@ def _data_file(folder: Path, path: str) -> str | None:
     up = 0
     while up < len(parts) and parts[up] == "..":
         up += 1
+    if ".." in parts[up:]:  # where a folder is a link, down and up again is not where it began
+        return "goes down into a folder and up again (..): write the path without that step"
     return _own_code(folder.joinpath(*parts[:up]), "/".join(parts[up:]))
 
 
@@ -916,7 +1076,12 @@ def _data_file(folder: Path, path: str) -> str | None:
 
 _SLOT_MODELS = {"all_answers": AllAnswers, "grpo": Grpo, "ppo": Ppo, "sac": Sac, "custom": Custom}
 _PARAM_MODELS = {"all_answers": AllAnswersParams, "grpo": GrpoParams, "ppo": PolicyParams, "sac": PolicyParams}
-_DATA_MODELS = {"synthetic": SyntheticData, "file": FileData, "api": ApiData}
+_DATA_MODELS = {
+    "synthetic": SyntheticData,
+    "file": FileData,
+    "api": ApiData,
+    **dict.fromkeys(EXCHANGE_BARS, ExchangeData),
+}
 _SECTIONS = {
     (): Config,
     ("optimize",): Optimize,

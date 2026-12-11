@@ -258,9 +258,52 @@ def test_a_fraction_of_a_second_is_kept_to_the_microsecond(tmp_path):
 
 
 def test_a_zone_is_for_times_written_without_one(tmp_path):
-    text = "time,close\n2026-01-05 09:30:00,5\n2026-01-05T16:30:00+01:00,6\n2026-01-06,7\n"
+    text = "time,close\n2026-01-05 09:30:00,5\n2026-01-05T16:30:00+01:00,6\n2026-01-06 00:00,7\n"
     bars = source(tmp_path, text, asset="AAA", time_is="close", zone="-05:00").bars()
     assert [stamp(bar.at) for bar in bars] == ["2026-01-05T14:30:00Z", "2026-01-05T15:30:00Z", "2026-01-06T05:00:00Z"]
+
+
+@pytest.mark.parametrize("zone", [".5Z", ".999999+00:00", "+0", "UTC", "+25:00", "Z "])
+def test_a_zone_is_hours_and_minutes_from_utc_and_nothing_else(tmp_path, zone):
+    with pytest.raises(ConfigError) as error:
+        source(tmp_path, BARS, zone=zone, **HOURLY)
+    assert problems(error.value) == {
+        "data.mine.zone": "must be Z, or hours and minutes from UTC such as +00:00 or -05:00"
+    }
+
+
+# A finance site's daily download: one row a day, named by the day alone.
+DAILY = "Date,Open,High,Low,Close,Volume\n2026-01-05,100,110,90,105,1000\n2026-01-06,105,111,95,97,900\n"
+DAILY_NAMES = {"time": "Date", "open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+
+
+def test_a_day_without_a_time_is_not_taken_as_the_moment_its_bar_closed(tmp_path):
+    # Read as the first moment of the day, Monday's close would be known before Monday traded.
+    error = refused(tmp_path, DAILY, asset="X", time_is="close", zone="+00:00", columns=DAILY_NAMES)
+    says = (
+        "is a day without a time, and with time_is: close the bar would be known when its day began: "
+        "write the time of the close, or say time_is: open with bar: 1d"
+    )
+    assert problems(error) == {"line 2: Date": says, "line 3: Date": says}
+    again = refused(tmp_path, DAILY, asset="X", time_is="close", bar="1d", zone="+00:00", columns=DAILY_NAMES)
+    assert problems(again) == problems(error)
+
+
+def test_a_day_is_when_a_daily_bar_opens(tmp_path):
+    bars = source(tmp_path, DAILY, asset="X", time_is="open", bar="1d", zone="-05:00", columns=DAILY_NAMES).bars()
+    assert [(stamp(bar.at), bar.close) for bar in bars] == [
+        ("2026-01-06T05:00:00Z", 105.0),
+        ("2026-01-07T05:00:00Z", 97.0),
+    ]
+    assert [stamp(bar.start) for bar in bars] == ["2026-01-05T05:00:00Z", "2026-01-06T05:00:00Z"]
+
+
+def test_an_item_dated_by_its_day_alone_is_refused(tmp_path):
+    news = '{"time": "2026-01-05", "source": "blog", "title": "t"}\n'
+    said = problems(refused(tmp_path, news, "news.jsonl", holds="items", zone="+00:00"))
+    assert said == {
+        "line 1: time": "is a day without a time: write when the item was known, such as 2026-01-05T21:30:00Z"
+    }
 
 
 # -------------------------------------------------------------------- items
@@ -343,7 +386,12 @@ def test_two_different_items_with_one_id_are_refused(tmp_path):
         ("100,102,99.5,101", "100,100.5,99.5,101", "line 2: high", "is below the close"),
         ("100,102,99.5,101", "100,102,100.5,101", "line 2: low", "is above the open"),
         ("101,12", "101,-1", "line 2: volume", "is below 0"),
-        ("2026-01-05T01:00:00Z", "2026-01-05T01:00:00", "line 3: time", "has no time zone"),
+        (
+            "2026-01-05T01:00:00Z",
+            "2026-01-05T01:00:00",
+            "line 3: time",
+            "has no time zone: end it with Z, or with an offset such as +00:00, or give this source a zone",
+        ),
         ("2026-01-05T01:00:00Z", "yesterday", "line 3: time", "is not a time"),
         ("2026-01-05T01:00:00Z", "2026-02-30T01:00:00Z", "line 3: time", "is not a time"),
         ("2026-01-05T01:00:00Z", "", "line 3: time", "is empty"),
@@ -367,7 +415,8 @@ def test_a_problem_is_named_by_the_file_s_own_column(tmp_path):
     text = "Date,Last\n2026-01-05,abc\n"
     said = problems(refused(tmp_path, text, asset="AAA", columns={"time": "Date", "close": "Last"}, time_is="close"))
     assert said == {
-        "line 2: Date": "has no time zone: end it with Z, or with an offset such as +00:00, or give this source a zone",
+        "line 2: Date": "is a day without a time, and with time_is: close the bar would be known when its day began: "
+        "write the time of the close, or say time_is: open with bar: 1d",
         "line 2: Last": "must be a number, not 'abc'",
     }
 
@@ -402,7 +451,33 @@ def test_every_wrong_line_is_reported_up_to_twenty(tmp_path):
     [
         ("seconds", "1767571200000", "is too far from 1970 to be seconds: is it written in milliseconds?"),
         ("milliseconds", "1767571200000000", "is too far from 1970 to be milliseconds: is it written in microseconds?"),
-        ("microseconds", "1e30", "is too far from 1970 to be microseconds"),
+        ("microseconds", "9" * 30, "is too far from 1970 to be microseconds"),
+        # What gawk prints for 1767571200000.5: twenty minutes before the time it stands for.
+        (
+            "milliseconds",
+            "1.76757e+12",
+            "is written with an exponent, which keeps only its first digits: write the number out",
+        ),
+        ("seconds", "1E9", "is written with an exponent, which keeps only its first digits: write the number out"),
+        (
+            "seconds",
+            "1e-999999999",
+            "is written with an exponent, which keeps only its first digits: write the number out",
+        ),
+        (
+            "microseconds",
+            "1e30",
+            "is written with an exponent, which keeps only its first digits: write the number out",
+        ),
+        ("milliseconds", "1767571200", "is within three years of 1970 as milliseconds: is it written in seconds?"),
+        (
+            "microseconds",
+            "1767571200000",
+            "is within three years of 1970 as microseconds: is it written in milliseconds?",
+        ),
+        ("milliseconds", "0", "is within three years of 1970 as milliseconds: is it written in seconds?"),
+        ("milliseconds", "-5", "is within three years of 1970 as milliseconds: is it written in seconds?"),
+        ("seconds", "7" * 65, "must be a number of seconds since 1970, not '" + "7" * 64 + "'"),
         ("seconds", "2026-01-05T00:00:00Z", "must be a number of seconds since 1970, not '2026-01-05T00:00:00Z'"),
         ("seconds", "1767571200.1234567", "has more digits than a microsecond"),
         ("microseconds", "1767571200000000.5", "has more digits than a microsecond"),
@@ -412,6 +487,110 @@ def test_every_wrong_line_is_reported_up_to_twenty(tmp_path):
 def test_a_counted_time_that_cannot_be_one_is_refused(tmp_path, times, written_as, says):
     said = problems(refused(tmp_path, f"time,close\n{written_as},5\n", asset="AAA", time_is="close", times=times))
     assert said == {"line 2: time": says}
+
+
+@pytest.mark.parametrize(
+    "written_as, says",
+    [
+        ("9" * 400, "is too far from 1970 to be seconds: is it written in milliseconds?"),
+        ("-" + "9" * 400, "is too far from 1970 to be seconds: is it written in milliseconds?"),
+        ("NaN", "must be a number of seconds since 1970, not NaN"),
+        ("-Infinity", "must be a number of seconds since 1970, not Infinity"),
+        ("true", "must be a number of seconds since 1970, not true or false"),
+    ],
+)
+def test_a_counted_time_in_json_that_cannot_be_one_is_refused(tmp_path, written_as, says):
+    line = f'{{"time": {written_as}, "close": 1}}\n'
+    said = problems(refused(tmp_path, line, "data.jsonl", asset="AAA", time_is="close", times="seconds"))
+    assert said == {"line 1: time": says}
+
+
+def test_a_counted_time_is_read_as_it_is_written_not_as_a_double_keeps_it(tmp_path):
+    # 1767571200.1 is kept by a double as 1767571200.0999999046...: the file says a tenth.
+    line = '{"time": 1767571200.1, "close": 1}\n{"time": 1767571201, "close": 2}\n'
+    bars = source(tmp_path, line, "data.jsonl", asset="AAA", time_is="close", times="seconds").bars()
+    assert [bar.at for bar in bars] == [utc("2026-01-05T00:00:00.1Z"), utc("2026-01-05T00:00:01Z")]
+
+
+def test_a_whole_number_too_large_to_keep_exactly_is_refused_in_a_csv_file_as_in_json(tmp_path):
+    exact = "cannot be kept exactly: a whole number may be at most 2^53 either way"
+    text = "time,close,volume\n2026-01-05T00:00:00Z,5,9007199254740993\n2026-01-05T01:00:00Z,5,-" + "1" * 40 + "\n"
+    assert problems(refused(tmp_path, text, asset="A", time_is="close")) == {
+        "line 2: volume": exact,
+        "line 3: volume": exact,
+    }
+    line = '{"time": "2026-01-05T00:00:00Z", "close": 5, "volume": 9007199254740993}\n'
+    assert problems(refused(tmp_path, line, "data.jsonl", asset="A", time_is="close")) == {"line 1: volume": exact}
+    kept = "time,close,volume\n2026-01-05T00:00:00Z,5,9007199254740992\n2026-01-05T01:00:00Z,5,000000000000000000012\n"
+    assert [bar.volume for bar in source(tmp_path, kept, asset="A", time_is="close").bars()] == [2.0**53, 12.0]
+
+
+@pytest.mark.parametrize("setting, length", [("bar", "142857143w"), ("delay", "9" * 23 + "w"), ("bar", "5201w")])
+def test_a_bar_or_a_delay_of_more_than_a_hundred_years_is_refused(tmp_path, setting, length):
+    with pytest.raises(ConfigError) as error:
+        source(tmp_path, BARS, **{**HOURLY, setting: length})
+    assert problems(error.value) == {f"data.mine.{setting}": "is longer than 5200w, which is a hundred years"}
+    assert len(source(tmp_path, BARS, **{**HOURLY, "delay": "5200w"}).bars()) == 3
+
+
+@pytest.mark.parametrize("name", ["DATA.CSV", ".csv", "data.Csv", "sub/x.y.csv"])
+def test_a_csv_file_is_one_by_the_end_of_its_name_however_it_is_written(tmp_path, name):
+    assert len(source(tmp_path, BARS, name, **HOURLY).bars()) == 3
+
+
+def test_a_header_given_for_a_file_must_name_what_is_needed(tmp_path):
+    error = refused(tmp_path, "2026-01-05T00:00:00Z,5\n", header=["time", "price"], asset="A", time_is="close")
+    assert "the header given for it has no column 'close' (it has: time, price)" in str(error)
+
+
+def test_values_in_json_are_read_without_the_spaces_around_them(tmp_path):
+    line = '{"time": " 2026-01-05T00:00:00Z ", "close": " 5 ", "asset": " AAA "}\n'
+    assert source(tmp_path, line, "data.jsonl", time_is="close").bars() == [Bar("AAA", T0, 5.0)]
+
+
+def test_an_item_without_an_id_gets_one_from_all_that_it_says(tmp_path):
+    one = '{"time": "2026-01-05T03:00:00Z", "source": "blog", "title": "Up", "text": "b"}\n'
+    other = one.replace("Up", "Down")
+    ids = [source(tmp_path, text, "n.jsonl", holds="items").items()[0].id for text in (one, other, one)]
+    assert ids[0] == ids[2] != ids[1] and ids[0].startswith("item-")
+
+
+@pytest.mark.parametrize("ident", ["true", "false", "1.5", "[1]"])
+def test_an_item_s_id_is_text_or_a_whole_number(tmp_path, ident):
+    line = f'{{"id": {ident}, "time": "2026-01-05T03:00:00Z", "source": "blog"}}\n'
+    said = problems(refused(tmp_path, line, "n.jsonl", holds="items"))
+    assert list(said) == ["line 1: id"] and said["line 1: id"].startswith("must be text or a whole number, not ")
+
+
+def test_a_time_that_leaves_the_years_there_are_is_refused_in_words(tmp_path):
+    late = '{"time": "9999-12-31T23:30:00Z", "source": "blog"}\n'
+    said = problems(refused(tmp_path, late, "n.jsonl", holds="items", delay="1h"))
+    assert said == {"line 1: time": "is a time that is known after the year 9999"}
+    early = "time,close\n0001-01-01T00:30:00Z,5\n"
+    said = problems(refused(tmp_path, early, asset="A", time_is="close", bar="1h"))
+    assert said == {
+        "line 2: time": "is the time of a bar that begins before the year 1 or is known after the year 9999"
+    }
+
+
+def test_a_high_below_the_open_is_refused_as_one_below_the_close_is(tmp_path):
+    text = "time,open,high,low,close\n2026-01-05T00:00:00Z,10,7,4,5\n2026-01-05T01:00:00Z,5,7,4,10\n"
+    assert problems(refused(tmp_path, text, **HOURLY)) == {
+        "line 2: high": "is below the open",
+        "line 3: high": "is below the close",
+    }
+
+
+def test_a_utf_16_file_without_its_mark_is_said_to_be_one(tmp_path):
+    error = refused(tmp_path, BARS.encode("utf-16-le"), **HOURLY)
+    assert "the file is not UTF-8 text (every other byte is empty, as in UTF-16): save it as UTF-8" in str(error)
+    assert "\x00" not in str(error)
+
+
+def test_a_whole_number_of_thousands_of_digits_is_refused_in_words_about_the_file(tmp_path):
+    line = '{"time": "2026-01-05T00:00:00Z", "close": ' + "7" * 5000 + "}\n"
+    said = problems(refused(tmp_path, line, "data.jsonl", asset="A", time_is="close"))
+    assert said == {"line 1": "is not valid JSON (it holds a whole number of more than 4300 digits)"}
 
 
 @pytest.mark.parametrize(
@@ -499,12 +678,21 @@ def test_a_file_that_is_not_there_is_refused_when_the_configuration_is_checked(t
     write(tmp_path, "data/Bars.csv", BARS)
     assert "file not found" in config_problems(tmp_path, path="data/prices.csv", **HOURLY)["data.mine.path"]
     assert "file not found" in config_problems(tmp_path, path=str(tmp_path / "nowhere.csv"), **HOURLY)["data.mine.path"]
+    write(tmp_path, "sub/inner.csv", BARS)
+    write(tmp_path, "ok.csv", BARS)
+    assert config_problems(tmp_path, path="sub/../ok.csv", **HOURLY) == {
+        "data.mine.path": "goes down into a folder and up again (..): write the path without that step"
+    }
     # Spelt as on disk, so that the configuration reads the same file on every system.
     assert config_problems(tmp_path, path="data/bars.csv", **HOURLY) == {
         "data.mine.path": "is named 'Bars.csv' on disk: write it with the same capitals"
     }
     assert "write / between folders" in config_problems(tmp_path, path="data\\Bars.csv", **HOURLY)["data.mine.path"]
     assert config_problems(tmp_path, path="data", **HOURLY)["data.mine.path"].startswith("must end in .csv or .jsonl")
+    for other in ("data/Bars.json", "data/Bars.txt", "data/Bars.csv.gz", "data/Bars.jsonl.bak"):
+        assert config_problems(tmp_path, path=other, **HOURLY)["data.mine.path"].startswith(
+            "must end in .csv or .jsonl"
+        )
     assert config_problems(tmp_path, path="data/Bars.xlsx", **HOURLY)["data.mine.path"].startswith(
         "must end in .csv or"
     )
