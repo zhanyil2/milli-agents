@@ -1,0 +1,31 @@
+# A sample milli-agents system. Every setting left out takes its default:
+#   milli-agents show milli-agents.yaml     prints the whole configuration
+#   milli-agents check milli-agents.yaml    says what is wrong, setting by setting
+
+purpose: "Swing trading of BTC and ETH on my own account"   # read against Milli's use limits
+mode: paper                          # backtest | paper (live trading is not built yet)
+
+agents:
+  sentiment: {model: "milli/mdl_sentiment"}   # where its weights are pulled from
+  trader:    {model: "milli/mdl_trader"}
+  sizing:    {}                      # no model yet: its first round creates one
+
+optimize:
+  target: milli                      # milli | local | docker | aws | azure | gcp
+  rounds: {max: 12, then_every: 7d, stop_after_no_gain: 2}
+  budget: {per_round_usd: 15, total_usd: 120}   # needed when a target costs money
+  slots:
+    sentiment:
+      answers: [negative, neutral, positive]    # a fixed set of answers: trained by all_answers
+      reward: [{fn: outcome_match, horizon: 4h}]
+    trader:
+      algo: all_answers              # grpo for a slot that writes text
+      answers: [long, flat, short]
+      reward: [{fn: pnl_net, weight: 1.0}, {fn: drawdown_penalty, weight: 0.5}]
+      env: {fees_bps: 5, slippage_bps: 2, horizon: 24h}
+      params: {lora_r: 16, learning_rate: 1.0e-4}
+    sizing:
+      algo: custom                   # your own RL code: local, docker or your own cloud, not Milli
+      code: "./my_rl/policy.py"
+      target: local
+  release: {paper_days: 14}
