@@ -9,25 +9,28 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import math
 import pkgutil
 import re
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
 
-import milli_agents.sources
+import milli_agents
 from milli_agents.config import ADAPTER_NAMES, ConfigError, parse_config
 from milli_agents.journal import Refused, canon, digest_of, stamp, utc
 from milli_agents.outcomes import Item, Price
-from milli_agents.sources import ADAPTERS, Bar, NewsItem, Source, Terms, adapter, open_sources, written
+from milli_agents.sources import ADAPTERS, Bar, NewsItem, Source, Terms, adapter, open_sources, synthetic, written
 
 pytestmark = pytest.mark.portability
 
 HERE = Path(__file__).resolve().parent
 README = HERE.parent / "README.md"
 T0 = "2026-01-05T00:00:00Z"
-SAMPLE_DIGEST = "sha256:156f59886e324c3ddc9233d1386d60dbb722ad6894d07c9eb59b79c4d3d5b3db"
+SAMPLE_DIGEST = "sha256:078df1b18c97ff89b294eba7c6fcc7c7c46436ce6ac2d58c01a6c464d8fef85b"
+LONG_DIGEST = "sha256:8ae797004ac0e25ebf27037ac5e708f8c0278889c3ba5a95a943af842f3ff7a2"
 
 
 def system(data: dict, folder: Path | None = None) -> dict[str, Source]:
@@ -153,16 +156,20 @@ def test_what_a_source_hands_over_is_written_one_way():
 
 
 def every_source_class() -> set[type]:
-    """Every class in the package that is a source, found by importing each of its modules."""
+    """Every class of the package that is a source, wherever in it the class is written and
+    whatever it is called there: each module is imported, and then every class that descends
+    from Source is one, however far down."""
+    for module in pkgutil.walk_packages(milli_agents.__path__, "milli_agents."):
+        if not module.name.endswith("__main__"):  # which runs the command
+            importlib.import_module(module.name)
     found: set[type] = set()
-    for module in pkgutil.iter_modules(milli_agents.sources.__path__):
-        loaded = importlib.import_module(f"milli_agents.sources.{module.name}")
-        found |= {
-            thing
-            for thing in vars(loaded).values()
-            if isinstance(thing, type) and issubclass(thing, Source) and thing is not Source
-        }
-    return found
+    look = [Source]
+    while look:
+        for below in look.pop().__subclasses__():
+            if below not in found:
+                found.add(below)
+                look.append(below)
+    return {source for source in found if source.__module__.split(".")[0] == "milli_agents"}
 
 
 def test_every_adapter_states_the_terms_it_relies_on():
@@ -174,12 +181,28 @@ def test_every_adapter_states_the_terms_it_relies_on():
         if terms.of not in ("you", "no one"):  # someone else's data: say where their terms are, and when they were read
             assert terms.url.startswith("https://"), name
             assert re.fullmatch(r"20[0-9]{2}-[01][0-9]-[0-3][0-9]", terms.read), name
+            # Read on a day that has been: not one still to come, and not before this package was begun.
+            assert "2026-12-01" <= terms.read <= datetime.now(UTC).date().isoformat(), name
 
 
 def test_no_source_is_left_out_of_that_check():
     # A source class that is not registered would be one whose terms nothing looks at.
     assert every_source_class() == set(ADAPTERS.values())
+    assert len(set(ADAPTERS.values())) == len(ADAPTERS)  # no class under two names
     assert sorted(ADAPTERS) == sorted(ADAPTER_NAMES)  # and the configuration offers exactly these
+    assert all(source.terms is vars(source)["terms"] for source in ADAPTERS.values())
+
+
+def test_a_source_class_in_the_package_is_found_wherever_it_is_written():
+    # The check above is only as good as its search: a class two steps below Source, written
+    # in a module that nothing registers from, has to turn up in it.
+    class Deep(ADAPTERS["file"]):
+        pass
+
+    Deep.__module__ = "milli_agents.somewhere.new"
+    assert Deep in every_source_class()
+    Deep.__module__ = "elsewhere"
+    assert Deep not in every_source_class()
 
 
 def test_an_adapter_that_states_no_terms_cannot_be_registered():
@@ -201,44 +224,138 @@ def test_an_adapter_that_states_no_terms_cannot_be_registered():
 
     with pytest.raises(TypeError, match="states no terms"):
         adapter("inherits")(Inherits)  # the terms of another adapter are not this one's
+
+    class Stated(Source):
+        terms = Terms(of="you", relies_on=SAID)
+
+    class Heir(Stated):
+        pass
+
+    with pytest.raises(TypeError, match="states no terms"):
+        adapter("heir")(Heir)  # nor are those of a class it comes from, registered or not
+    assert before == ADAPTERS
+
+
+SAID = "The data is yours, or you have the right to use it as you mean to."
+
+
+def test_terms_made_past_the_checks_do_not_register_an_adapter():
+    before = dict(ADAPTERS)
+
+    class Unchecked(Terms):  # a kind of terms that checks nothing
+        def __post_init__(self):
+            pass
+
+    hollow = object.__new__(Terms)  # and terms that were never checked
+    for name, value in {"of": "An Exchange", "relies_on": SAID, "url": "", "read": ""}.items():
+        object.__setattr__(hollow, name, value)
+    bare = object.__new__(Terms)
+    for terms, says in [
+        (Unchecked(of="", relies_on=""), "states no terms: give its class"),
+        (hollow, r"states no terms that can be read \(terms of someone else's data must say where"),
+        (bare, r"states no terms that can be read \("),
+        (ADAPTERS["file"].terms, "states no terms of its own: these are another adapter's"),
+    ]:
+        with pytest.raises(TypeError, match=says):
+            adapter("loose")(type("Loose", (Source,), {"terms": terms}))
+    assert before == ADAPTERS
+
+
+@pytest.mark.parametrize("name", ["", "Loose", "my adapter", "9lives", "a-b", "a.b", "a\n", 5, None])
+def test_an_adapter_s_name_is_one_a_configuration_can_give(name):
+    before = dict(ADAPTERS)
+    with pytest.raises(TypeError, match="small letters, digits and _"):
+        adapter(name)(type("Loose", (Source,), {"terms": Terms(of="you", relies_on=SAID)}))
+    assert before == ADAPTERS
+
+
+@pytest.mark.parametrize("thing", [object, dict, lambda: None, Source("x", None), "Source", Terms])
+def test_only_a_source_class_is_registered(thing):
+    before = dict(ADAPTERS)
+    with pytest.raises(TypeError, match="the loose adapter must be a class that is a Source"):
+        adapter("loose")(thing)
     assert before == ADAPTERS
 
 
 def test_an_adapter_is_registered_once():
-    with pytest.raises(TypeError, match="already"):
+    before = dict(ADAPTERS)
+    with pytest.raises(TypeError, match="an adapter named file is already registered"):
 
         @adapter("file")
         class Again(Source):
             terms = Terms(of="you", relies_on="x" * 60 + ".")
 
+    assert before == ADAPTERS
+
+
+THEIRS = {"of": "An Exchange", "relies_on": SAID, "url": "https://x.example/terms", "read": "2026-12-11"}
+WHOSE = "terms must say whose data it is: `of`"
+RELIES = "terms must say what the adapter relies on, in whole sentences: `relies_on`"
+READ = "terms of someone else's data must say the day they were read, as 2026-12-11: `read`"
+
 
 @pytest.mark.parametrize(
-    "terms, says",
+    "changed, says",
     [
-        ({"of": "", "relies_on": "A sentence."}, "whose"),
-        ({"of": "you", "relies_on": ""}, "relies on"),
-        ({"of": "An Exchange", "relies_on": "A sentence."}, "url"),
-        (
-            {"of": "An Exchange", "relies_on": "A sentence.", "url": "http://x.example/terms", "read": "2026-12-11"},
-            "https",
-        ),
-        ({"of": "An Exchange", "relies_on": "A sentence.", "url": "https://x.example/terms"}, "read"),
-        ({"of": "An Exchange", "relies_on": "A sentence.", "url": "https://x.example/terms", "read": "today"}, "read"),
-        ({"of": "you", "relies_on": "A sentence.", "url": "ftp://x"}, "https"),
+        ({"of": ""}, WHOSE),
+        ({"of": "  "}, WHOSE),
+        ({"of": 5}, WHOSE),
+        ({"relies_on": ""}, RELIES),
+        ({"relies_on": "A sentence."}, RELIES),
+        ({"relies_on": "x" * 38 + "."}, RELIES),  # too short to say what terms allow
+        ({"relies_on": " " * 60 + "x."}, RELIES),
+        ({"relies_on": "x" * 60}, RELIES),  # not a whole sentence
+        ({"relies_on": 5}, RELIES),
+        ({"url": ""}, "terms of someone else's data must say where they are published: `url`"),
+        ({"url": "http://x.example/terms"}, "the `url` of terms must start with https://"),
+        ({"url": "ftp://x.example/terms"}, "the `url` of terms must start with https://"),
+        ({"url": "https://"}, "the `url` of terms must be the address of a page"),
+        ({"url": "https://terms"}, "the `url` of terms must be the address of a page"),
+        ({"url": "https:///x.example"}, "the `url` of terms must be the address of a page"),
+        ({"read": ""}, READ),
+        ({"read": "today"}, READ),
+        ({"read": "2026-02-30"}, READ),  # no such day
+        ({"read": "2026-13-01"}, READ),
+        ({"read": "1999-12-11"}, READ),  # before this package, or any of its adapters, was written
+        ({"read": "2100-01-01"}, READ),
+        ({"read": "2026-12-11 "}, READ),
+        ({"read": 20261211}, READ),
     ],
 )
-def test_terms_that_say_too_little_cannot_be_written(terms, says):
-    with pytest.raises(ValueError, match=says):
-        Terms(**terms)
+def test_terms_that_say_too_little_cannot_be_written(changed, says):
+    with pytest.raises(ValueError) as error:
+        Terms(**{**THEIRS, **changed})
+    assert str(error.value) == says
+
+
+def test_terms_that_say_enough_can_be_written():
+    assert (
+        Terms(**THEIRS).line()
+        == f"An Exchange's data, under its terms at https://x.example/terms (read 2026-12-11). {SAID}"
+    )
+    assert Terms(of="you", relies_on="x" * 39 + ".").line() == "Your own data. " + "x" * 39 + "."
+    assert Terms(of="no one", relies_on=SAID).line() == f"No one's data. {SAID}"
+    with pytest.raises(ValueError, match="https"):
+        Terms(of="you", relies_on=SAID, url="ftp://x.example")  # where your own data's terms have an address
 
 
 def test_the_readme_shows_every_adapter_s_terms_as_the_adapter_states_them():
-    readme = README.read_text(encoding="utf-8")
+    # Each adapter has its own row, and the row says whose data it is and what the adapter
+    # relies on in the adapter's own words: not another adapter's, and not last year's.
+    rows = {}
+    data = README.read_text(encoding="utf-8").split("\n## Data\n")[1].split("\n## ")[0]
+    for text in data.splitlines():
+        cells = [cell.strip() for cell in text.strip().strip("|").split("|")]
+        if text.startswith("| `") and len(cells) == 3:
+            assert cells[0].strip("`") not in rows, text
+            rows[cells[0].strip("`")] = (cells[1], cells[2])
+    assert sorted(rows) == sorted(ADAPTERS)
     for name, source in ADAPTERS.items():
-        assert f"`{name}`" in readme, name
-        assert source.terms.relies_on in readme, name
-        if source.terms.url:
-            assert source.terms.url in readme and source.terms.read in readme, name
+        terms = source.terms
+        whose = {"you": "Yours", "no one": "No one's"}.get(terms.of)
+        if whose is None:
+            whose = f"{terms.of}'s, under [its terms]({terms.url}) as read on {terms.read}"
+        assert rows[name] == (whose, terms.relies_on), name
 
 
 def test_a_source_says_whose_data_it_reads_in_one_line():
@@ -276,21 +393,113 @@ def test_made_up_bars_follow_one_another_and_each_is_known_at_its_close():
             assert bar.open == bars[n - 1].close
 
 
+def nearest(times: int, by: int) -> int:
+    """`times / by` to the nearest whole number, a half going up."""
+    return (2 * times + by) // (2 * by)
+
+
 def test_the_first_made_up_bars_worked_by_hand():
-    # In millionths of a unit, with whole numbers only: a bar moves by a chance amount of up
-    # to `swing_bps` either way, drawn in hundredths of a basis point.
-    bars = made_up(seed=11, bars=3, assets={"AAA": 250}, swing_bps=40).bars()
-    millionths = 250_000_000
+    # With whole numbers only, a price in millionths of a millionth of a unit: a bar moves
+    # by a chance amount of up to `swing_bps` either way, drawn in hundredths of a basis
+    # point, which is millionths. Up by m is times (1 + m), down by m is divided by (1 + m).
+    # The first price and the swing are worked as they are written, 2.01 and 1.15, and not as
+    # a double keeps them, which is a little less than either.
+    bars = made_up(seed=11, bars=40, assets={"AAA": 2.01}, swing_bps=1.15).bars()
+    price, moves = 2_010_000_000_000, []
+    assert int(2.01 * 10**12) < price and int(1.15 * 100) < 115
     for n, bar in enumerate(bars):
-        move = draw(11, "AAA", n, "move") % 8001 - 4000
-        closed = max(1, millionths * (1_000_000 + move) // 1_000_000)
-        top, bottom = max(millionths, closed), min(millionths, closed)
-        high = top + top * (draw(11, "AAA", n, "high") % 2001) // 1_000_000
-        low = max(1, bottom - bottom * (draw(11, "AAA", n, "low") % 2001) // 1_000_000)
-        assert (bar.open, bar.close) == (millionths / 1_000_000, closed / 1_000_000)
-        assert (bar.high, bar.low) == (high / 1_000_000, low / 1_000_000)
+        move = draw(11, "AAA", n, "move") % 231 - 115
+        moves.append(move)
+        if move >= 0:
+            closed = nearest(price * (1_000_000 + move), 1_000_000)
+        else:
+            closed = nearest(price * 1_000_000, 1_000_000 - move)
+        top, bottom = max(price, closed), min(price, closed)
+        high = top + top * (draw(11, "AAA", n, "high") % 58) // 1_000_000
+        low = bottom - bottom * (draw(11, "AAA", n, "low") % 58) // 1_000_000
+        assert (bar.open, bar.close) == (price / 10**12, closed / 10**12), n
+        assert (bar.high, bar.low) == (high / 10**12, low / 10**12), n
         assert bar.volume == float(100 + draw(11, "AAA", n, "volume") % 900)
-        millionths = closed
+        price = closed
+    assert min(moves) < 0 < max(moves)  # both ways were worked
+
+
+@pytest.mark.parametrize("price", [1, 2, 3, 7, 10**6, 95_000 * 10**12])
+def test_a_move_down_undoes_the_move_up_and_no_price_falls_to_nothing(price):
+    for move in (1, 57, 4000, 100_000, 200_000):  # the last is the most there is: a swing and a push of a tenth each
+        up, down = synthetic._moved(price, move), synthetic._moved(price, -move)
+        assert down >= 1 and up >= price >= down
+        assert abs(synthetic._moved(up, -move) - price) <= 1 and abs(synthetic._moved(down, move) - price) <= 1
+        exact = Fraction(price * 1_000_000, 1_000_000 + move)
+        assert abs(down - exact) <= Fraction(1, 2)  # to the nearest whole number
+
+
+def test_a_long_made_up_run_starts_as_a_short_one_and_is_the_same_on_every_system():
+    alone = made_up(seed=5, bars=24, assets={"AAA": 250}).bars()
+    long = made_up(seed=5, bars=120_000, assets={"AAA": 250}, swing_bps=20).bars()
+    short = made_up(seed=5, bars=24, assets={"AAA": 250}, swing_bps=20).bars()
+    assert long[:24] == short != alone and len(long) == 120_000
+    assert digest_of(written(long, [])) == LONG_DIGEST  # every bar of it: a slip in the middle would heal by the end
+
+
+def test_how_often_a_note_is_right_is_exact_to_the_millionth():
+    # The note is right when its draw, in millionths, is below `right`: at `right` itself it is not.
+    drawn = draw(9, "AAA", 0, "right") % 1_000_000
+    plain = {"seed": 9, "bars": 6, "assets": {"AAA": 250}, "swing_bps": 0}
+    for right, comes_true in ((drawn / 1_000_000, False), ((drawn + 1) / 1_000_000, True)):
+        source = made_up(**plain, notes={"every": "6h", "lasts": "4h", "move_bps": 400, "right": right})
+        assert followed(source, 4) == [comes_true], right
+
+
+def test_a_made_up_price_is_not_pulled_down_as_it_goes():
+    # Thirty paths of the widest swing there is. Were a move down taken off as a share (up a
+    # tenth, then a tenth off, ends one part in a hundred lower), every path would lose
+    # about e^-5 over its 3000 bars. As it is, they end above and below where they began.
+    ends = []
+    for seed in range(30):
+        bars = made_up(seed=seed, bars=3000, assets={"AAA": 250}, swing_bps=1000).bars()
+        ends.append(math.log(bars[-1].close / 250))
+    assert abs(sum(ends) / len(ends)) < 1.75  # three times what chance alone gives the mean of thirty
+    assert 8 <= sum(end > 0 for end in ends) <= 22
+
+
+def test_a_small_made_up_price_still_moves_both_ways():
+    # At a cent, a move of a hundredth of a basis point is far less than a millionth of a unit.
+    bars = made_up(seed=3, bars=2000, assets={"AAA": 0.01}, swing_bps=1).bars()
+    ups, downs = sum(bar.close > bar.open for bar in bars), sum(bar.close < bar.open for bar in bars)
+    assert ups + downs >= 1960 and abs(ups - downs) < 150
+    assert len({bar.close for bar in bars}) > 1500
+
+
+@pytest.mark.parametrize(
+    "settings, says",
+    [
+        (
+            {"bars": 7501, "swing_bps": 1000},
+            "is too many for a swing of 1000 basis points a bar: the price would wander too far to stay a price. "
+            "Make at most 7500 bars, or a smaller swing",
+        ),
+        (
+            {"bars": 1_000_000, "assets": {"AAA": 5}, "swing_bps": 87},
+            "is too many for a swing of 87 basis points a bar: the price would wander too far to stay a price. "
+            "Make at most 990883 bars, or a smaller swing",
+        ),
+        (  # no swing at all: a push of a tenth every hour, one way or the other, 2500 times and no more
+            {"bars": 7000, "swing_bps": 0, "notes": {"every": "1h", "lasts": "1h", "move_bps": 1000}},
+            "is too many for a swing of 0 basis points a bar and a push of 1000 every 1h: the price would wander "
+            "too far to stay a price. Make at most 2499 bars, or a smaller swing or push",
+        ),
+    ],
+)
+def test_made_up_data_that_would_wander_out_of_what_a_price_is_is_refused(settings, says):
+    assert refused({"market": {"adapter": "synthetic", **settings}}) == {"data.market.bars": says}
+
+
+def test_the_longest_and_widest_made_up_data_there_is_stays_a_price():
+    for first in (0.01, 1e12):
+        bars = made_up(seed=1, bars=7500, assets={"AAA": first}, swing_bps=1000).bars()
+        assert len(bars) == 7500 and all(0 < bar.low <= bar.close <= bar.high < 1e300 for bar in bars)
+        assert len({bar.close for bar in bars[-200:]}) == 200  # still moving at its end
 
 
 def test_one_asset_s_made_up_path_does_not_depend_on_the_others_or_on_how_long_it_runs():
@@ -384,6 +593,20 @@ def test_what_a_note_says_changes_nothing_that_was_known_before_it():
         ({"assets": {}}, "data.market.assets", "at least 1"),
         ({"assets": {"AAA": 0}}, "data.market.assets.AAA", "at least 0.01"),
         ({"assets": {"AAA": 0.001}}, "data.market.assets.AAA", "at least 0.01"),
+        ({"assets": {"AAA": 1.1e12}}, "data.market.assets.AAA", "must be at most 1e12"),
+        ({"assets": {"AAA": 1e300}}, "data.market.assets.AAA", "must be at most 1e12"),
+        (
+            {"bars": 500_001, "assets": {"A": 1, "B": 1}},
+            "data.market.bars",
+            "makes 1000002 bars for 2 assets: at most 1000000",
+        ),
+        ({"bar": "5201w"}, "data.market.bar", "is longer than 5200w, which is a hundred years"),
+        ({"bar": "9" * 30 + "w"}, "data.market.bar", "is longer than 5200w, which is a hundred years"),
+        (
+            {"notes": {"lasts": "4h", "move_bps": 0.03}},
+            "data.market.notes.move_bps",
+            "is too small to move a price over 4 bars",
+        ),
         ({"assets": {"A\tA": 5}}, "data.market.assets.A\tA", "one line"),
         ({"assets": ["AAA"]}, "data.market.assets", "settings"),
         ({"swing_bps": -1}, "data.market.swing_bps", "greater than or equal to 0"),

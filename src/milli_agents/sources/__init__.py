@@ -24,25 +24,44 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 from ..journal import Refused, canon, line, moment, number, stamp, utc
 from ..outcomes import Item, Price, _above_zero
 
 _MOST_TEXT = 100_000  # characters of one item's text
 _DAY = re.compile(r"20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])")
+_FEWEST = 40  # characters in which no terms can be said
+
+
+def _is_a_day(written: str) -> bool:
+    try:
+        date.fromisoformat(written)
+    except ValueError:  # the 31st of a month that has 30 days
+        return False
+    return True
 
 
 class DataError(Exception):
     """Why a source could not hand over its data. It names the source as the configuration does."""
 
     def __init__(self, source: str, message: str, problems: Iterable[Any] = ()):
-        self.source, self.message, self.problems = source, message, list(problems)
-        lines = [f"data.{source}: {message}"]
+        # What a server or a file said may be in the words: none of it may steer a terminal.
+        self.source, self.message = source, _plain(message)
+        self.problems = [type(p)(_plain(p.field), _plain(p.message)) for p in problems]
+        lines = [f"data.{source}: {self.message}"]
         lines += [f"  {p.field}: {p.message}" if p.field else f"  {p.message}" for p in self.problems]
         super().__init__("\n".join(lines))
+
+
+def _plain(text: str) -> str:
+    """`text` with each character that cannot be printed written out, as `\\x1b` for an escape."""
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
 
 
 # ------------------------------------------------------------- what is handed over
@@ -161,14 +180,17 @@ class Terms:
     def __post_init__(self):
         if not isinstance(self.of, str) or not self.of.strip():
             raise ValueError("terms must say whose data it is: `of`")
-        if not isinstance(self.relies_on, str) or not self.relies_on.strip().endswith("."):
+        said = self.relies_on.strip() if isinstance(self.relies_on, str) else ""
+        if len(said) < _FEWEST or not said.endswith("."):
             raise ValueError("terms must say what the adapter relies on, in whole sentences: `relies_on`")
-        if self.url and not self.url.startswith("https://"):
+        if self.url and not (isinstance(self.url, str) and self.url.startswith("https://")):
             raise ValueError("the `url` of terms must start with https://")
+        if self.url and "." not in (urlsplit(self.url).hostname or ""):
+            raise ValueError("the `url` of terms must be the address of a page")
         if self.of not in ("you", "no one"):
             if not self.url:
                 raise ValueError("terms of someone else's data must say where they are published: `url`")
-            if not _DAY.fullmatch(self.read):
+            if not (isinstance(self.read, str) and _DAY.fullmatch(self.read) and _is_a_day(self.read)):
                 raise ValueError("terms of someone else's data must say the day they were read, as 2026-12-11: `read`")
 
     def line(self) -> str:
@@ -186,14 +208,25 @@ ADAPTERS: dict[str, type[Source]] = {}  # by the name a configuration gives unde
 
 def adapter(name: str) -> Callable[[type], type]:
     """Register a source class as the adapter that a configuration calls `name`. The class
-    must state its own terms: another adapter's terms, inherited, are not its own."""
+    must state its own terms: another adapter's terms, inherited or handed on, are not its own."""
 
     def register(source: type) -> type:
-        if not isinstance(vars(source).get("terms"), Terms):
+        if not isinstance(name, str) or not re.fullmatch("[a-z][a-z0-9_]*", name):
+            raise TypeError(f"an adapter's name is small letters, digits and _, and starts with a letter: not {name!r}")
+        if not (isinstance(source, type) and issubclass(source, Source)):
+            raise TypeError(f"the {name} adapter must be a class that is a Source")
+        terms = vars(source).get("terms")
+        if type(terms) is not Terms:
             raise TypeError(
                 f"the {name} adapter states no terms: give its class `terms = Terms(of=..., relies_on=...)`, "
                 "which says whose data it reads and what it relies on"
             )
+        try:  # checked once more: there are ways to make one that pass by the checks
+            Terms(terms.of, terms.relies_on, terms.url, terms.read)
+        except (AttributeError, ValueError) as error:
+            raise TypeError(f"the {name} adapter states no terms that can be read ({error})") from None
+        if any(terms is other.terms for other in ADAPTERS.values()):
+            raise TypeError(f"the {name} adapter states no terms of its own: these are another adapter's")
         if name in ADAPTERS:
             raise TypeError(f"an adapter named {name} is already registered")
         ADAPTERS[name] = source
@@ -212,9 +245,10 @@ class Source:
 
     terms: ClassVar[Terms]
 
-    def __init__(self, name: str, settings: Any, folder: Path | None = None, *, fetch=None, now=None):
+    def __init__(self, name: str, settings: Any, folder: Path | None = None, *, fetch=None, now=None, sleep=None):
         self.name, self.settings, self.folder = name, settings, folder
-        self._fetch, self._now = fetch, now
+        self.adapter = getattr(settings, "adapter", "")  # as the configuration calls it
+        self._fetch, self._now, self._sleep = fetch, now, sleep
 
     def bars(self, start: Any = None, end: Any = None) -> list[Bar]:
         return []
@@ -232,13 +266,13 @@ def known(records: Iterable[Any], start: Any, end: Any) -> list[Any]:
     return sorted(kept, key=lambda r: (r.at, r.asset, getattr(r, "id", "")))
 
 
-def open_sources(config: Any, folder: Path | None = None, *, fetch=None, now=None) -> dict[str, Source]:
+def open_sources(config: Any, folder: Path | None = None, *, fetch=None, now=None, sleep=None) -> dict[str, Source]:
     """The sources of a configuration, by name. `folder` is what relative paths start from.
     Nothing is read yet: a source reads when it is asked for bars or items."""
     return {
-        name: ADAPTERS[settings.adapter](name, settings, folder, fetch=fetch, now=now)
+        name: ADAPTERS[settings.adapter](name, settings, folder, fetch=fetch, now=now, sleep=sleep)
         for name, settings in config.data.items()
     }
 
 
-from . import api, files, synthetic  # noqa: E402,F401  each module registers its adapter
+from . import api, exchanges, files, synthetic  # noqa: E402,F401  each module registers its adapter

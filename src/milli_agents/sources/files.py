@@ -46,7 +46,8 @@ class File(Source):
         if self._records is None:
             path, table = self.path, Table(self.settings)
             text = file_text(path)
-            rows = self._csv(path, text, table) if path.suffix.lower() == ".csv" else self._json(text)
+            # By the end of its name, as the settings check it: `.csv` alone is a name that ends in .csv.
+            rows = self._csv(path, text, table) if path.name.lower().endswith(".csv") else self._json(text)
             records, problems = table.read(rows)
             refuse(path, problems)
             self._records = records

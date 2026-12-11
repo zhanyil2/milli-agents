@@ -27,6 +27,15 @@ def refuse(source: Any, problems: list[Problem]) -> None:
         raise ConfigError(source, cut)
 
 
+def not_json(error: ValueError) -> str:
+    """Why text is not JSON, in words that are about the text."""
+    if isinstance(error, json.JSONDecodeError):
+        return f"{error.msg} at character {error.pos + 1}"
+    if "set_int_max_str_digits" in str(error):  # Python's words for it are about Python
+        return "it holds a whole number of more than 4300 digits"
+    return str(error)
+
+
 class Twice(ValueError):
     """A name that one record gives twice."""
 
@@ -61,10 +70,7 @@ def json_rows(text: str) -> Iterator[tuple[int, dict | None, Problem | None]]:
             yield number, None, Problem(where, "is not valid JSON: it is nested too deeply")
             continue
         except ValueError as error:
-            said = (
-                f"{error.msg} at character {error.pos + 1}" if isinstance(error, json.JSONDecodeError) else str(error)
-            )
-            yield number, None, Problem(where, f"is not valid JSON ({said})")
+            yield number, None, Problem(where, f"is not valid JSON ({not_json(error)})")
             continue
         if not isinstance(record, dict):
             yield number, None, Problem(where, 'must be one {...} with names and values, such as {"at": ...}')

@@ -22,7 +22,12 @@ from . import Bar, NewsItem
 
 _PER_UNIT = {"seconds": 1_000_000, "milliseconds": 1_000, "microseconds": 1}  # microseconds in one
 _FINER = {"seconds": ": is it written in milliseconds?", "milliseconds": ": is it written in microseconds?"}
-_EXPONENT = re.compile(r"[eE]([+-]?[0-9]+)$")
+_COARSER = {"milliseconds": ": is it written in seconds?", "microseconds": ": is it written in milliseconds?"}
+_EARLY = 10**14  # microseconds: about three years, within which no time counted finely from 1970 is taken
+_FARTHEST = 10**18  # a whole number beyond this is no time in any unit: the year 9999 is 2.5e17 microseconds
+_EXPONENT = re.compile(r"[eE]")
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_WHOLE = re.compile(r"[+-]?[0-9]+")
 _LONGEST_NUMBER = 64  # characters of a time counted from 1970
 
 
@@ -107,7 +112,8 @@ class Table:
                 start, closed = (when - self.bar if self.bar is not None else None), when
             return Bar(asset, closed + self.delay, start=start, **values)
         except OverflowError:
-            wrong.append(self._problem(where, "time", "is the time of a bar that ends after the year 9999"))
+            said = "is the time of a bar that begins before the year 1 or is known after the year 9999"
+            wrong.append(self._problem(where, "time", said))
         except Refused as refused:
             ours = "time" if refused.field in ("at", "start") else refused.field
             wrong.append(self._problem(where, ours, refused.message))
@@ -170,6 +176,13 @@ class Table:
             if not NUMBER.fullmatch(value):
                 wrong.append(self._problem(where, ours, f"must be a number, not {value!r}"))
                 return None
+            if _WHOLE.fullmatch(value):
+                # As for a whole number in JSON: beyond 2^53 a double keeps a neighbour of it.
+                digits = value.lstrip("+-").lstrip("0")
+                if len(digits) > 16 or int(digits or "0") > 2**53:
+                    said = "cannot be kept exactly: a whole number may be at most 2^53 either way"
+                    wrong.append(self._problem(where, ours, said))
+                    return None
             return float(value)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int | float)):
             wrong.append(self._problem(where, ours, f"must be a number, not {_written(value)}"))
@@ -190,6 +203,16 @@ class Table:
         """The moment that `value` writes, or why it writes none."""
         if not isinstance(value, str):
             return f"must be text such as 2026-01-05T04:00:00Z, not {_written(value)}"
+        if _DAY.fullmatch(value):
+            # A day is not a moment. A bar may open with its day; anything else that is read
+            # as the day's first moment would be known before it happened.
+            if not self.bars:
+                return "is a day without a time: write when the item was known, such as 2026-01-05T21:30:00Z"
+            if self.settings.time_is != "open":
+                return (
+                    "is a day without a time, and with time_is: close the bar would be known when its day began: "
+                    "write the time of the close, or say time_is: open with bar: 1d"
+                )
         try:
             return utc(value)
         except ValueError as error:
@@ -211,17 +234,25 @@ class Table:
         if isinstance(value, str):
             if len(value) > _LONGEST_NUMBER or not NUMBER.fullmatch(value):
                 return not_one + repr(value[:_LONGEST_NUMBER])
-            exponent = _EXPONENT.search(value)
-            if exponent and abs(int(exponent[1])) > 400:  # not worked out: it would be a number of thousands of digits
-                return too_far if int(exponent[1]) > 0 else "has more digits than a microsecond"
+            if _EXPONENT.search(value):
+                # 1.76757e+12 is what a program writes once it has dropped the digits that say when.
+                return "is written with an exponent, which keeps only its first digits: write the number out"
             count = Fraction(value)
-        elif isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        elif isinstance(value, bool) or not isinstance(value, int | float):
             return not_one + _written(value)
+        elif isinstance(value, int):
+            if abs(value) > _FARTHEST:
+                return too_far
+            count = Fraction(value)
+        elif not math.isfinite(value):
+            return not_one + ("NaN" if value != value else "Infinity")
         else:
-            count = Fraction(value) if isinstance(value, int) else Fraction(repr(value))
+            count = Fraction(repr(value))
         count *= _PER_UNIT[times]
         if count.denominator != 1:
             return "has more digits than a microsecond"
+        if times in _COARSER and abs(count.numerator) < _EARLY:
+            return f"is within three years of 1970 as {times}{_COARSER[times]}"
         try:
             return from_micro(count.numerator)
         except OverflowError:
