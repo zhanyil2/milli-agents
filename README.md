@@ -91,7 +91,7 @@ Rules the journal keeps:
 - **Nothing guessed.** An outcome that later data could still change is left waiting. A price as old as the horizon is not used, so an asset that stopped trading does not show a return of 0. A joiner judges a decision from the data it is given, so it is told which decisions that data covers.
 - **An outcome does not depend on the answer.** It is a fact about what happened next, so a reward can be worked out from it for every answer the agent could have given.
 - **No account.** A fill has an id, a decision, a time, a quantity, a price and a fee. A field that names an account is refused.
-- **The same everywhere.** Times are UTC, kept as whole microseconds, and read by one fixed pattern. Numbers are kept exactly, and a whole number too large for that (above 2^53) is refused where a number is measured. The arithmetic is the four basic operations, which give the same bits on every system. Whether a price has moved by the stated share is worked exactly on the numbers as written: from 10 to 12 is a move of 0.2.
+- **The same everywhere.** Times are UTC, kept as whole microseconds, and read by one fixed pattern. Numbers are doubles, as JSON's are: a number written with more digits than a double keeps (about 17) is kept as the nearest double, and a whole number too large to keep (above 2^53) is refused where a number is measured. The arithmetic is the four basic operations, which give the same bits on every system. Whether a price has moved by the stated share is worked in exact decimal arithmetic on the numbers as they are kept: from 10 to 12 is a move of 0.2. A return or a move too large to be a number is listed as could not be joined.
 - **Every refusal names the file.** A file that is not a journal, one that cannot be read or written, one that another program is writing and one that another program changed are each refused with the file's name.
 
 ### Replaying a recorded day
@@ -114,6 +114,8 @@ The sample day comes with the package: three agents on two made-up price paths. 
 
 One journal takes one day after another. A replay judges the returns and events of its own folder's decisions only, because its prices and items say nothing about another day's. So an outcome whose horizon runs past the folder's `end` waits, and it is joined when a folder that covers both the decision and the horizon is replayed. A folder may cover any stretch of time, and may overlap what was replayed before.
 
+Replay folders in the order of their days. A fill or a label joins a decision that the journal already holds, so one that is about a decision in a folder replayed later is not joined then (a fill, and a label that names its decision, are listed as could not be joined). Replaying its folder once more joins it, and no order writes an outcome that the days do not give. One horizon has one name in a journal: a day that writes `240m` where the journal holds `4h` is refused before anything is written.
+
 A recorded day is a folder:
 
 | File | What it holds |
@@ -125,7 +127,7 @@ A recorded day is a folder:
 | `fills.jsonl` | `id`, `decision`, `at`, `quantity` (below zero for a sale), `price`, and optionally `fee` |
 | `labels.jsonl` | `name`, `value`, `at`, and either `decision` or `asset` with `start` and `end` (and optionally `agent`) |
 
-Only `day.yaml` and `decisions.jsonl` are required. The records of a file may come in any order, and a record dated after the day's `end` is not used. Every time is written with its zone, like `2026-01-05T04:00:00Z`, with at most six digits after the seconds. A wrong line is refused with its file, its line and its field named, and an unknown field or a name given twice is refused too. So is a file in the folder whose name is nearly one of the six (`Prices.csv`, `fill.jsonl`), or any other `.csv`, `.jsonl`, `.json`, `.yaml` or `.yml` file: left alone, it would be read on one system and silently left out on another.
+Only `day.yaml` and `decisions.jsonl` are required. The records of a file may come in any order, and a record dated after the day's `end` is not used. Every time is written with its zone (`Z`, `+00:00`, `+0000` or `+00`), like `2026-01-05T04:00:00Z`, and to the microsecond at most: any digits after the sixth must be zeros. A wrong line is refused with its file, its line and its field named, and an unknown field or a name given twice is refused too. So is a file in the folder whose name is nearly one of the six (`Prices.csv`, `fill.jsonl`), or any other `.csv`, `.jsonl`, `.json`, `.yaml` or `.yml` file: left alone, it would be read on one system and silently left out on another. What systems and editors leave beside a file is not refused (names that start with a dot or with `~$`, such as the `._prices.csv` that a Mac's `tar` adds), nor is a folder inside the folder. One of the six that is there but cannot be a file, such as a link whose target is missing, is refused and not left out.
 
 The replay is a check of the journal and its joiners. It does not run agents against a market: that is the simulator, in a later step. It does the whole join again at every look at the clock, so a long recording with a short `step` is slow; at most 100,000 looks are made.
 

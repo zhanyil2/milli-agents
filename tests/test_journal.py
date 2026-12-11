@@ -549,6 +549,12 @@ def test_an_asset_may_be_written_in_any_script(tmp_path):
         ("2026-01-05T04:00:00.123456+00:00", T0 + timedelta(microseconds=123456)),
         ("2026-01-04T22:30:00-05:30", T0),
         ("2026-01-05T04:00:00-00:00", T0),
+        ("2026-01-05T04:00:00+0000", T0),  # as `date +%FT%T%z` and strftime's %z write it
+        ("2026-01-05T13:00:00+0900", T0),
+        ("2026-01-05 04:00:00+00", T0),  # as PostgreSQL writes it
+        ("2026-01-04T23:00:00-05", T0),
+        ("2026-01-05T04:00:00.000000000Z", T0),  # nanoseconds, none of them lost
+        ("2026-01-05T04:00:00.123456000+00:00", T0 + timedelta(microseconds=123456)),
     ],
 )
 def test_the_ways_a_time_may_be_written(text, moment):
@@ -572,7 +578,11 @@ def test_the_ways_a_time_may_be_written(text, moment):
         ("2026-01-05T24:00:00Z", "not a time"),
         ("2026-02-30T04:00:00Z", "not a time"),
         ("2026-01-05T04:00:00+24:00", "not a time"),
-        ("2026-01-05T04:00:00+0900", "not a time"),
+        ("2026-01-05T04:00:00+090", "not a time"),
+        ("2026-01-05T04:00:00+09000", "not a time"),
+        ("2026-01-05T04:00:00+2400", "not a time"),
+        ("2026-01-05T04:00:00+24", "not a time"),
+        ("2026-01-05T04:00:00+09:0", "not a time"),
         ("2026-01-05Z", "not a time"),
         ("2026-01-05T04:00:00.1234567Z", "microsecond"),  # cut short, two moments would become one
         ("2026-01-05T04:00:00.123456789+00:00", "microsecond"),
@@ -804,3 +814,35 @@ def test_a_journal_that_another_program_holds_locked_is_not_called_something_els
     finally:
         another.execute("ROLLBACK")
         another.close()
+
+
+def test_a_refusal_to_rewrite_names_the_journal(tmp_path):
+    path = tmp_path / "j.sqlite"
+    with Journal(path) as journal:
+        journal.record(decided())
+        journal.add([an_outcome(decided())])
+        with pytest.raises(JournalError, match="never rewritten") as refused:
+            journal.record(decided(answer="other"))
+        assert str(refused.value).startswith(f"{path}: ")
+        with pytest.raises(JournalError, match="never rewritten") as refused:
+            journal.add([an_outcome(decided(), value={"return": 0.5})])
+        assert str(refused.value).startswith(f"{path}: ")
+    with Journal() as journal:
+        journal.record(decided())
+        with pytest.raises(JournalError, match="never rewritten") as refused:
+            journal.holds(decided(answer="other"))
+        assert str(refused.value).startswith("The journal: ")
+        assert journal.name == "The journal"
+
+
+def test_a_journal_waits_for_another_program_only_as_long_as_it_was_told(tmp_path, monkeypatch):
+    asked, connect = [], sqlite3.connect
+
+    def remembering(*args, **kwargs):
+        asked.append(kwargs)
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", remembering)
+    Journal(tmp_path / "j.sqlite", wait=0.25).close()
+    Journal(tmp_path / "k.sqlite").close()
+    assert [kwargs["timeout"] for kwargs in asked] == [0.25, 5.0]

@@ -29,6 +29,7 @@ decisions it covers with `decisions`.
 from __future__ import annotations
 
 import bisect
+import math
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -333,6 +334,18 @@ def _to_judge(journal: Journal, agents: Iterable[str] | None, decisions: Iterabl
 # ------------------------------------------------------------------ joiners
 
 
+def one_name_for(journal: Journal, horizon: str) -> None:
+    """Raise `JournalError` when the journal holds returns at this horizon under another
+    name, such as `4h` for `240m`: the returns at one horizon go by one name."""
+    span = _span(horizon)
+    for name in journal.names("return"):
+        if name != horizon and _is_span(name, span):
+            raise JournalError(
+                f"{journal.name} holds returns at this horizon under the name {name!r}, and {horizon!r} "
+                f"would be a second name for them: write the horizon as {name!r}"
+            )
+
+
 def join_returns(
     journal: Journal,
     prices: Iterable[Price],
@@ -353,12 +366,7 @@ def join_returns(
     `decisions` to those ids."""
     span = _span(horizon)
     limit, named = (_span(fresh), fresh) if fresh is not None else (span, horizon)
-    for name in journal.names("return"):
-        if name != horizon and _is_span(name, span):
-            raise JournalError(
-                f"the journal holds returns at this horizon under the name {name!r}, and {horizon!r} "
-                f"would be a second name for them: write the horizon as {name!r}"
-            )
+    one_name_for(journal, horizon)
     complete = None if until is None else micro(utc(until))
     series = _Prices(prices, complete)
     held = {outcome.decision: outcome for outcome in journal.outcomes(kind="return", name=horizon)}
@@ -375,13 +383,16 @@ def join_returns(
             tally.not_found(held.get(decision.id), f"{decision}: no price newer than {named} at the decision")
         elif end - leave[0] >= limit:
             tally.not_found(held.get(decision.id), f"{decision}: no price newer than {named} at the horizon")
+        elif not math.isfinite(gain := leave[1] / entry[1] - 1.0):
+            why = f"{decision}: the return from {entry[1]!r} to {leave[1]!r} is too large to keep as a number"
+            tally.not_found(held.get(decision.id), why)
         else:
             value = {
                 "entry": entry[1],
                 "entry_at": stamp(from_micro(entry[0])),
                 "exit": leave[1],
                 "exit_at": stamp(from_micro(leave[0])),
-                "return": leave[1] / entry[1] - 1.0,
+                "return": gain,
             }
             found = Outcome(decision.id, "return", horizon, from_micro(end), value)
             tally.found(found, held.get(decision.id), str(decision))
@@ -477,6 +488,7 @@ def join_events(
         end = start + span
         # The earliest confirmation, as (when, 0 for an item and 1 for a move, what is recorded).
         first: tuple[int, int, dict] | None = None
+        unkept: str | None = None
         for at, name in news.get(decision.asset, ()):
             if start < at <= end:
                 first = (at, 0, {"confirmed": True, "by": "item", "item": name})
@@ -493,7 +505,12 @@ def join_events(
                 if abs(_as_written(price) - _as_written(entry[1])) >= needed:
                     if first is None or (at, 1) < first[:2]:
                         first = (at, 1, {"confirmed": True, "by": "move", "move": price / entry[1] - 1.0})
+                        if not math.isfinite(first[2]["move"]):
+                            unkept = f"the move from {entry[1]!r} to {price!r} is too large to keep as a number"
                     break
+        if unkept is not None:
+            tally.not_found(held.get(decision.id), f"{decision}: {unkept}")
+            continue
         if first is not None:
             found = Outcome(decision.id, "event", rule.name, from_micro(first[0]), first[2])
         elif complete >= end:
