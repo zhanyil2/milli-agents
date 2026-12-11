@@ -653,13 +653,16 @@ def test_a_decision_at_the_very_end_of_the_day_is_recorded(day):
         ("day.yaml", "day.yml"),
         ("items.jsonl", "ITEMS.JSONL"),
         ("decisions.jsonl", "decisions (1).jsonl"),
+        ("day.yaml", "day (1).yaml"),  # as a browser names a file that it saves a second time
+        ("prices.csv", "prices copy.csv"),  # and as Finder names a copy
+        ("items.jsonl", "items-2.jsonl"),
     ],
 )
 def test_a_file_whose_name_is_nearly_right_is_refused_and_not_left_out(day, name, wrong):
     # A disk that takes Prices.csv for prices.csv (macOS, Windows) would read it, and Linux would not.
     (day / name).rename(day / wrong)
     problem = refused(day)
-    assert problem.source.name == wrong and name in str(problem)
+    assert problem.source.name == wrong and f"did you mean {name}?" in str(problem)
 
 
 def test_other_files_in_the_folder_are_left_alone(day):
@@ -749,17 +752,23 @@ def test_a_day_that_names_a_horizon_otherwise_than_the_journal_is_refused_before
     assert main(["replay", str(morning), "--journal", str(journal)]) == 0
     with Journal(journal, create=False) as held:
         before = held.export()
+    # The afternoon starts with two decisions that the journal does not hold: without the
+    # refusal they would be written at the first look, before the returns are joined.
+    later = part(day, tmp_path / "later", "2026-01-05T14:00:00Z", "2026-01-06T06:00:00Z")
     change(
-        day / "day.yaml",
+        later / "day.yaml",
         "  - {horizon: 4h, agents: [sentiment, news]}",
         "  - {horizon: 240m, agents: [sentiment, news]}",
     )
     capsys.readouterr()
-    assert main(["replay", str(day), "--journal", str(journal)]) == 2
+    assert main(["replay", str(later), "--journal", str(journal)]) == 2
     said = capsys.readouterr().err
     assert str(journal) in said and "under the name '4h'" in said
     with Journal(journal, create=False) as held:
         assert held.export() == before
+    change(later / "day.yaml", "horizon: 240m", "horizon: 4h")
+    assert main(["replay", str(later), "--journal", str(journal)]) == 0
+    assert "new this time: 18 decisions" in capsys.readouterr().out
 
 
 def test_a_price_too_long_to_keep_is_refused(day):
