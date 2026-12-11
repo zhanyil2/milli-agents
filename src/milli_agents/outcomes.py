@@ -18,7 +18,12 @@ left `waiting`, and one that the data cannot give is listed in `without` with th
 So a joiner run early and again later writes the same journal as one run at the end.
 
 The arithmetic is the four basic operations on doubles, which give the same bits on every
-system. Nothing here calls a logarithm or a power, which do not.
+system. Nothing here calls a logarithm or a power, which do not. Whether a price has moved
+by a stated size is worked exactly, on the numbers as they are written.
+
+A joiner judges a decision from the data it is given, whatever that data leaves out. When
+the data covers only some of what the journal holds (one day of a week, say), name the
+decisions it covers with `decisions`.
 """
 
 from __future__ import annotations
@@ -27,12 +32,15 @@ import bisect
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
+from functools import lru_cache
 from typing import Any
 
 from .config import AGENT_NAME, AGENT_NAME_RULE, seconds
 from .journal import (
     Decision,
     Journal,
+    JournalError,
     Outcome,
     Refused,
     canon,
@@ -176,8 +184,9 @@ class EventRule:
 class Joined:
     """What one call of a joiner did.
 
-    `added` outcomes are new in the journal and `already` were there, the same. `waiting`
-    decisions have no outcome yet because the data does not reach far enough. `without`
+    `added` outcomes are new in the journal. `already` were there, and the data given does
+    not say otherwise: it gives the same, or it cannot give one. `waiting` decisions have
+    no outcome yet because the data does not reach far enough. `without`
     says, line by line, what could not be joined and why. `differs` lists recorded outcomes
     that the data given now contradicts: the journal keeps what it recorded."""
 
@@ -219,6 +228,13 @@ def _span(duration: Any, field: str | None = None) -> int:
         raise Refused(field, str(error)) from None
 
 
+@lru_cache(maxsize=4096)
+def _as_written(value: float) -> Fraction:
+    """A number as the decimal that it prints as, which is the one a person wrote: 0.07 is
+    7/100 here, and not the double nearest to it."""
+    return Fraction(repr(value))
+
+
 class _Prices:
     """Prices by asset, in order of the time they became known."""
 
@@ -250,6 +266,13 @@ class _Prices:
         times = self._times.get(asset, [])
         for index in range(bisect.bisect_right(times, after), bisect.bisect_right(times, up_to)):
             yield times[index], self._known[asset][times[index]]
+
+
+def _is_span(name: str, span: int) -> bool:
+    try:
+        return _span(name) == span
+    except ValueError:
+        return False
 
 
 class _Tally:
@@ -296,9 +319,15 @@ def _first_known(record: Fill | Label) -> tuple:
     return (micro(record.at), record.name, canon(record.value), record.decision, record.asset, record.agent, window)
 
 
-def _about_an_asset(journal: Journal, agents: Iterable[str] | None) -> list[Decision]:
-    wanted = None if agents is None else {agents} if isinstance(agents, str) else set(agents)
-    return [d for d in journal.decisions() if d.asset and (wanted is None or d.agent in wanted)]
+def _to_judge(journal: Journal, agents: Iterable[str] | None, decisions: Iterable[str] | None) -> list[Decision]:
+    """The decisions about an asset, narrowed to the agents named and to the decisions named."""
+
+    def named(names: Iterable[str] | None) -> set[str] | None:
+        return None if names is None else {names} if isinstance(names, str) else set(names)
+
+    by, ids = named(agents), named(decisions)
+    about = [d for d in journal.decisions() if d.asset and (by is None or d.agent in by)]
+    return about if ids is None else [d for d in about if d.id in ids]
 
 
 # ------------------------------------------------------------------ joiners
@@ -311,6 +340,7 @@ def join_returns(
     *,
     until: datetime | str | None = None,
     agents: Iterable[str] | None = None,
+    decisions: Iterable[str] | None = None,
     fresh: str | None = None,
 ) -> Joined:
     """Join each decision's return at `horizon` (such as `4h`): the price at the horizon over
@@ -319,14 +349,21 @@ def join_returns(
     The prices are taken as complete up to `until`. Without it, each asset's prices are
     taken as complete up to its own latest one. A price is not used once it is as old as
     `fresh`, which is the horizon unless given: without that, an asset that stopped trading
-    would show a return of 0. `agents` narrows the decisions to those agents."""
+    would show a return of 0. `agents` narrows the decisions to those agents, and
+    `decisions` to those ids."""
     span = _span(horizon)
     limit, named = (_span(fresh), fresh) if fresh is not None else (span, horizon)
+    for name in journal.names("return"):
+        if name != horizon and _is_span(name, span):
+            raise JournalError(
+                f"the journal holds returns at this horizon under the name {name!r}, and {horizon!r} "
+                f"would be a second name for them: write the horizon as {name!r}"
+            )
     complete = None if until is None else micro(utc(until))
     series = _Prices(prices, complete)
     held = {outcome.decision: outcome for outcome in journal.outcomes(kind="return", name=horizon)}
     tally = _Tally()
-    for decision in _about_an_asset(journal, agents):
+    for decision in _to_judge(journal, agents, decisions):
         start = micro(decision.at)
         end = start + span
         reach = complete if complete is not None else series.reach(decision.asset)
@@ -412,13 +449,18 @@ def join_events(
     items: Iterable[Item] = (),
     prices: Iterable[Price] = (),
     agents: Iterable[str] | None = None,
+    decisions: Iterable[str] | None = None,
 ) -> Joined:
     """Join, to each decision, whether the event that `rule` describes was confirmed within
     the rule's horizon after it, and by what.
 
     `until` says how far the items and prices are complete, and nothing after it is looked
     at. A confirmation counts as soon as it is seen, since nothing later can come before
-    it. That no event happened is said only once `until` has reached the end of the horizon."""
+    it. That no event happened is said only once `until` has reached the end of the horizon.
+
+    An item that is not given counts as an item that did not come. So the items and prices
+    must cover every decision that is judged: `agents` narrows those to some agents, and
+    `decisions` to some ids."""
     span = _span(rule.horizon)
     complete = micro(utc(until))
     series = _Prices(prices, complete)
@@ -430,7 +472,7 @@ def join_events(
         about.sort()
     held = {outcome.decision: outcome for outcome in journal.outcomes(kind="event", name=rule.name)}
     tally = _Tally()
-    for decision in _about_an_asset(journal, agents):
+    for decision in _to_judge(journal, agents, decisions):
         start = micro(decision.at)
         end = start + span
         # The earliest confirmation, as (when, 0 for an item and 1 for a move, what is recorded).
@@ -445,11 +487,12 @@ def join_events(
                 why = f"{decision}: no price newer than {rule.horizon} at the decision, so no move can be measured"
                 tally.not_found(held.get(decision.id), why)
                 continue
+            # Worked exactly: in doubles, a move from 10 to 12 is 0.19999999999999996, and not 0.2.
+            needed = _as_written(rule.move) * _as_written(entry[1])
             for at, price in series.between(decision.asset, start, end):
-                move = price / entry[1] - 1.0
-                if abs(move) >= rule.move:
+                if abs(_as_written(price) - _as_written(entry[1])) >= needed:
                     if first is None or (at, 1) < first[:2]:
-                        first = (at, 1, {"confirmed": True, "by": "move", "move": move})
+                        first = (at, 1, {"confirmed": True, "by": "move", "move": price / entry[1] - 1.0})
                     break
         if first is not None:
             found = Outcome(decision.id, "event", rule.name, from_micro(first[0]), first[2])

@@ -133,6 +133,9 @@ def test_a_time_must_say_its_zone(at, why):
         ({"agent": "a" * 33}, "agent", "lower-case"),
         ({"agent": "trader\n"}, "agent", "lower-case"),
         ({"agent": 5}, "agent", "lower-case"),
+        ({"agent": "nul"}, "agent", "device name"),
+        ({"agent": "com1"}, "agent", "device name"),
+        ({"asset": "BTC\x7fUSD"}, "asset", "one line"),
         ({"asset": 5}, "asset", "must be text"),
         ({"asset": None}, "asset", "must be text"),
         ({"asset": "BTC\nUSD"}, "asset", "one line"),
@@ -148,6 +151,8 @@ def test_a_time_must_say_its_zone(at, why):
         ({"answer": {"size": [1, float("inf")]}}, "answer.size.1", "finite"),
         ({"answer": {"a": {1: 2}}}, "answer.a", "must be text"),
         ({"answer": {"when": T0}}, "answer.when", "datetime"),
+        ({"answer": {"n": 10**5000}}, "answer", "too long"),
+        ({"seen": [10**5000]}, "seen", "too long"),
         ({"position": True}, "position", "number"),
         ({"position": "1"}, "position", "number"),
         ({"position": float("inf")}, "position", "finite"),
@@ -356,7 +361,7 @@ def test_a_file_that_may_not_be_written_is_refused_and_closed(tmp_path, opened):
     try:
         if os.access(path, os.W_OK):
             pytest.skip("this user may write any file")
-        with pytest.raises(JournalError, match="cannot be opened") as refused:
+        with pytest.raises(JournalError, match="cannot be written") as refused:
             Journal(path)
         assert str(path) in str(refused.value)
         assert [closed(connection) for connection in opened] == [True]
@@ -530,3 +535,245 @@ def test_an_asset_may_be_written_in_any_script(tmp_path):
     with Journal(tmp_path / "j.sqlite") as journal:
         assert journal.decisions()[0].asset == "BTC-€ 日本"
         assert journal.export().isascii()
+
+
+# --------------------------------------------- what the independent review found
+
+
+@pytest.mark.parametrize(
+    "text, moment",
+    [
+        ("2026-01-05T04:00Z", T0),
+        ("2026-01-05 04:00:00Z", T0),
+        ("2026-01-05T04:00:00.5Z", T0 + timedelta(milliseconds=500)),
+        ("2026-01-05T04:00:00.123456+00:00", T0 + timedelta(microseconds=123456)),
+        ("2026-01-04T22:30:00-05:30", T0),
+        ("2026-01-05T04:00:00-00:00", T0),
+    ],
+)
+def test_the_ways_a_time_may_be_written(text, moment):
+    assert utc(text) == moment
+
+
+@pytest.mark.parametrize(
+    "text, why",
+    [
+        ("2026-01-05T04:30:15+00:00:00.5", "not a time"),  # Python 3.13 reads this half a second earlier than 3.12
+        ("2026-01-05T04:30:15.Z", "not a time"),  # Python 3.12 takes this and 3.13 does not
+        ("2026-01-05T02.5Z", "not a time"),  # half past two in ISO 8601, and two o'clock to Python
+        ("2026-01-05T04Z", "not a time"),
+        ("20260105T040000Z", "not a time"),
+        ("2026-W02-1T04:00:00Z", "not a time"),
+        ("2026-01-05t04:00:00z", "not a time"),
+        ("2026-01-05T04:00:00\x00Z", "not a time"),
+        ("2026-01-05T04:00:00Z\n", "not a time"),
+        (" 2026-01-05T04:00:00Z", "not a time"),
+        ("２０２６-01-05T04:00:00Z", "not a time"),  # digits, though not the ASCII ones
+        ("2026-01-05T24:00:00Z", "not a time"),
+        ("2026-02-30T04:00:00Z", "not a time"),
+        ("2026-01-05T04:00:00+24:00", "not a time"),
+        ("2026-01-05T04:00:00+0900", "not a time"),
+        ("2026-01-05Z", "not a time"),
+        ("2026-01-05T04:00:00.1234567Z", "microsecond"),  # cut short, two moments would become one
+        ("2026-01-05T04:00:00.123456789+00:00", "microsecond"),
+    ],
+)
+def test_a_time_is_read_one_way_by_every_python(text, why):
+    with pytest.raises(ValueError, match=why):
+        utc(text)
+
+
+@pytest.mark.parametrize("position", [10**400, -(10**400), 2**53 + 1, -(2**53) - 1])
+def test_a_number_that_cannot_be_kept_exactly_is_refused(position):
+    with pytest.raises(Refused) as refused:
+        decided(position=position)
+    assert refused.value.field == "position" and "exactly" in refused.value.message
+    assert decided(position=2**53).position == float(2**53)
+
+
+def test_whether_a_journal_holds_a_decision_can_be_asked_without_writing():
+    with Journal() as journal:
+        assert journal.holds(decided()) is False
+        assert journal.counts()["decisions"] == 0
+        journal.record(decided())
+        assert journal.holds(decided()) is True
+        with pytest.raises(JournalError, match="never rewritten"):
+            journal.holds(decided(answer="short"))
+        assert journal.counts()["decisions"] == 1
+
+
+def test_an_empty_file_is_not_made_a_journal_when_one_was_only_to_be_read(tmp_path):
+    path = tmp_path / "notes.txt"
+    path.touch()
+    with pytest.raises(JournalError, match="not a milli-agents journal"):
+        Journal(path, create=False)
+    assert path.read_bytes() == b""
+
+
+def test_a_name_that_sqlite_takes_to_mean_no_file_is_a_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    try:
+        with Journal(":memory:") as journal:
+            journal.record(decided())
+    except JournalError:
+        return  # Windows has no file of that name, and says so
+    with Journal(":memory:", create=False) as journal:
+        assert journal.counts()["decisions"] == 1
+    assert [entry.name for entry in tmp_path.iterdir()] == [":memory:"]
+
+
+def test_a_name_too_long_for_a_file_is_refused(tmp_path):
+    for create in (True, False):
+        with pytest.raises(JournalError) as refused:
+            Journal(tmp_path / ("j" * 5000), create=create)
+        assert str(refused.value).count("j" * 5000) == 1
+
+
+def test_a_journal_that_may_not_be_written_can_still_be_read(tmp_path):
+    path = tmp_path / "j.sqlite"
+    with Journal(path) as journal:
+        journal.record(decided())
+    path.chmod(0o444)
+    try:
+        if os.access(path, os.W_OK):
+            pytest.skip("this user may write any file")
+        with Journal(path, create=False) as journal:
+            assert journal.counts()["decisions"] == 1
+            assert journal.record(decided()) is False  # nothing to write
+            with pytest.raises(JournalError, match="cannot be written") as refused:
+                journal.record(decided(agent="news"))
+            assert str(path) in str(refused.value)
+            with pytest.raises(JournalError, match="cannot be written"):
+                journal.add([an_outcome(decided())])
+            assert journal.counts() == {"decisions": 1, "return": 0, "fill": 0, "label": 0, "event": 0}
+    finally:
+        path.chmod(0o644)
+
+
+def test_a_journal_that_another_program_is_writing_says_so(tmp_path):
+    path = tmp_path / "j.sqlite"
+    with Journal(path, wait=0.05) as journal:
+        journal.record(decided())
+        other = sqlite3.connect(path, isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")  # another program is in the middle of writing
+            with pytest.raises(JournalError, match="cannot be written") as refused:
+                journal.record(decided(agent="news"))
+            assert str(path) in str(refused.value) and "locked" in str(refused.value)
+            assert journal.counts()["decisions"] == 1  # reading goes on
+            other.execute("ROLLBACK")
+            assert journal.record(decided(agent="news")) is True
+        finally:
+            other.close()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE decisions SET answer = 'not json'",
+        "UPDATE decisions SET agent = 'NOT A NAME'",
+        "UPDATE decisions SET at = 'noon'",
+        "UPDATE decisions SET at = 9223372036854775807",
+        "UPDATE decisions SET position = 'much'",
+        "UPDATE outcomes SET value = '{'",
+        "UPDATE outcomes SET kind = 'profit'",
+        "UPDATE outcomes SET at = 'later'",
+    ],
+)
+def test_a_journal_that_another_program_changed_is_refused_by_name(tmp_path, change):
+    path = tmp_path / "j.sqlite"
+    with Journal(path) as journal:
+        journal.record(decided(position=1.0))
+        journal.add([an_outcome(decided())])
+    db = sqlite3.connect(path)
+    db.execute(change)
+    db.commit()
+    db.close()
+    with Journal(path) as journal:
+        with pytest.raises(JournalError, match="cannot be read") as refused:
+            journal.export()
+        assert str(path) in str(refused.value)
+
+
+def test_adding_to_a_journal_that_another_program_changed_is_refused_by_name(tmp_path):
+    path = tmp_path / "j.sqlite"
+    with Journal(path) as journal:
+        journal.record(decided())
+        journal.add([an_outcome(decided())])
+    db = sqlite3.connect(path)
+    db.execute("UPDATE outcomes SET at = 'later'")
+    db.commit()
+    db.close()
+    with Journal(path) as journal:
+        with pytest.raises(JournalError, match="cannot be read") as refused:
+            journal.add([an_outcome(decided(), value={"return": 0.5})])
+        assert str(path) in str(refused.value)
+
+
+def test_a_journal_whose_file_is_damaged_is_refused_by_name(tmp_path):
+    path = tmp_path / "j.sqlite"
+    with Journal(path) as journal:
+        for hour in range(300):
+            journal.record(decided(at=T0 + timedelta(hours=hour), seen={"text": "x" * 200}))
+    whole = path.read_bytes()
+    assert len(whole) > 40_000
+    path.write_bytes(whole[:8192] + bytes(len(whole) - 8192))
+    with pytest.raises(JournalError) as refused:
+        with Journal(path, create=False) as journal:
+            journal.export()
+    assert str(path) in str(refused.value)
+
+
+def test_two_programs_that_open_a_new_journal_at_once_both_get_it(tmp_path, monkeypatch):
+    path = tmp_path / "j.sqlite"
+    connect = sqlite3.connect
+    another_made_it = []
+
+    class Raced(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == "BEGIN IMMEDIATE" and not another_made_it:
+                # Between this program's look at the empty file and its first write,
+                # another program makes the journal.
+                another_made_it.append(True)
+                Journal(path).close()
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **more: connect(*args, factory=Raced, **more))
+    with Journal(path) as journal:
+        assert journal.record(decided()) is True
+    assert another_made_it
+
+
+def test_what_is_read_together_is_one_state_of_the_journal(tmp_path):
+    path = tmp_path / "j.sqlite"
+    with Journal(path) as journal, Journal(path, wait=0.05) as another:
+        journal.record(decided())
+        with journal.reading():
+            before = journal.export()
+            with pytest.raises(JournalError, match="cannot be written"):
+                another.record(decided(agent="news"))
+            assert (journal.counts()["decisions"], journal.export()) == (1, before)
+        assert another.record(decided(agent="news")) is True
+        assert journal.counts()["decisions"] == 2
+
+
+def test_two_programs_that_record_the_same_decision_at_once_both_keep_it(tmp_path, monkeypatch):
+    path = tmp_path / "j.sqlite"
+    Journal(path).close()
+    connect = sqlite3.connect
+    another_recorded_it = []
+
+    class Raced(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == "BEGIN IMMEDIATE" and not another_recorded_it:
+                # Between this program's look for the decision and its write, another records it.
+                another_recorded_it.append(True)
+                with Journal(path) as another:
+                    assert another.record(decided()) is True
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **more: connect(*args, factory=Raced, **more))
+    with Journal(path) as journal:
+        assert journal.record(decided()) is False
+        assert journal.counts()["decisions"] == 1
+    assert another_recorded_it

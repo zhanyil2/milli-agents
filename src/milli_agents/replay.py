@@ -28,7 +28,15 @@ from importlib import resources
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import BeforeValidator, Field, ValidationError, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from .config import (
     AGENT_NAME_RULE,
@@ -47,7 +55,11 @@ from .config import (
 from .journal import Decision, Journal, Refused, stamp, utc
 from .outcomes import EventRule, Fill, Item, Joined, Label, Price, join_events, join_fills, join_labels, join_returns
 
+_FILES = ("day.yaml", "decisions.jsonl", "prices.csv", "items.jsonl", "fills.jsonl", "labels.jsonl")
+_LOOKS_LIKE_DATA = (".yaml", ".yml", ".csv", ".jsonl", ".json")
 _MOST_PROBLEMS = 20  # of one file that are listed; the rest are counted
+_MOST_LOOKS = 100_000  # at the clock, in one replay
+_LONGEST = "5200w"  # a step or a horizon: a hundred years
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
@@ -57,30 +69,45 @@ def _moment(value: Any) -> datetime:
     return utc(value)
 
 
+def _not_endless(duration: str) -> str:
+    if seconds(duration) > seconds(_LONGEST):
+        raise ValueError(f"is longer than {_LONGEST}, which is a hundred years")
+    return duration
+
+
 Moment = Annotated[datetime, BeforeValidator(_moment)]
+Span = Annotated[Duration, AfterValidator(_not_endless)]
+Agents = Annotated[list[AgentName], Field(min_length=1)]
 
 
 class Returns(_Settings):
     """Join the return at `horizon`, for every agent or for those named."""
 
-    horizon: Duration
-    agents: list[AgentName] | None = None
+    horizon: Span
+    agents: Agents | None = None
 
 
 class Events(_Settings):
     """Join whether an event was confirmed, by this rule, for every agent or for those named."""
 
     name: Text
-    horizon: Duration
+    horizon: Span
     sources: list[Text] = Field(default_factory=list)
     move: Number | None = Field(None, gt=0)
-    agents: list[AgentName] | None = None
+    agents: Agents | None = None
 
     @model_validator(mode="after")
-    def _confirms_by_something(self) -> Events:
+    def _is_a_rule(self) -> Events:
         if not self.sources and self.move is None:
             raise ValueError("needs sources or a move: nothing else confirms an event")
+        try:
+            self.rule()
+        except Refused as refused:
+            raise ValueError(f"{refused.field}: {refused.message}") from None
         return self
+
+    def rule(self) -> EventRule:
+        return EventRule(self.name, self.horizon, tuple(self.sources), self.move)
 
 
 class Day(_Settings):
@@ -88,7 +115,7 @@ class Day(_Settings):
 
     start: Moment
     end: Moment
-    step: Duration = "1h"  # how often the replay looks at the clock
+    step: Span = Field("1h", validate_default=True)  # how often the replay looks at the clock
     returns: list[Returns] = Field(default_factory=list)
     events: list[Events] = Field(default_factory=list)
 
@@ -98,6 +125,18 @@ class Day(_Settings):
         if "start" in info.data and end <= info.data["start"]:
             raise ValueError("must be after start")
         return end
+
+    @field_validator("step")
+    @classmethod
+    def _few_enough_looks(cls, step: str, info: ValidationInfo) -> str:
+        if "start" in info.data and "end" in info.data:
+            looks = (info.data["end"] - info.data["start"]) // timedelta(seconds=seconds(step)) + 1
+            if looks > _MOST_LOOKS:
+                raise ValueError(
+                    f"makes {looks} looks at the clock from start to end, and at most {_MOST_LOOKS} are made: "
+                    "use a longer step"
+                )
+        return step
 
     @field_validator("events")
     @classmethod
@@ -142,6 +181,7 @@ def load_day(folder: str | Path, name: str | None = None) -> Recorded:
     """Read the recorded day in `folder`. Raises `ConfigError`, which names the file, the
     line and the field of everything that is wrong in the first file that is wrong."""
     folder = folder if hasattr(folder, "read_bytes") else Path(folder)
+    _refuse_strays(folder)
     source = folder / "day.yaml"
     try:
         day = Day.model_validate(read_settings(source))
@@ -191,6 +231,23 @@ def sample_day() -> Recorded:
     return load_day(resources.files("milli_agents") / "templates" / "sample_day", name="the sample day")
 
 
+def _refuse_strays(folder) -> None:
+    """Refuse a file whose name is nearly that of one of a day's files, or that looks like one
+    of them. Left alone, `Prices.csv` would be read on a disk that takes it for `prices.csv`
+    (macOS, Windows) and left out without a word on one that does not (Linux)."""
+    try:
+        names = sorted(entry.name for entry in folder.iterdir())
+    except OSError:
+        return  # not a folder that can be listed: the day.yaml that is not found says so
+    for name in names:
+        low = name.casefold()
+        if name in _FILES or not (low in _FILES or low.endswith(_LOOKS_LIKE_DATA)):
+            continue
+        meant = [low] if low in _FILES else difflib.get_close_matches(low, _FILES, n=1, cutoff=0.75)
+        advice = f"did you mean {meant[0]}?" if meant else f"those are {', '.join(_FILES)}. Move it out of the folder"
+        raise ConfigError(folder / name, [Problem("", f"is not a file of a recorded day: {advice}")])
+
+
 _SECTIONS = {(): Day, ("returns",): Returns, ("events",): Events}
 
 
@@ -235,11 +292,11 @@ class _Twice(ValueError):
 
 
 def _no_name_twice(pairs: list[tuple[str, Any]]) -> dict:
-    names = [name for name, _ in pairs]
-    for name in names:
-        if names.count(name) > 1:
-            raise _Twice(name)
-    return dict(pairs)
+    record = dict(pairs)
+    if len(record) < len(pairs):
+        names = [name for name, _ in pairs]
+        raise _Twice(next(name for name in record if names.count(name) > 1))
+    return record
 
 
 def _lines(source, make, required: bool = False) -> list[tuple[int, Any]]:
@@ -251,7 +308,10 @@ def _lines(source, make, required: bool = False) -> list[tuple[int, Any]]:
     needed = [name for name, field in fields.items() if field.default is dataclasses.MISSING]
     records: list[tuple[int, Any]] = []
     problems: list[Problem] = []
-    for number, text in enumerate(file_text(source).splitlines(), start=1):
+    # A line ends at a line feed. Not `splitlines()`: it also ends one at U+2028, U+2029 and
+    # U+0085, which JSON takes inside text as they are. (A carriage return before the line
+    # feed is white space to JSON.)
+    for number, text in enumerate(file_text(source).split("\n"), start=1):
         if not text.strip():
             continue
         where = f"line {number}"
@@ -292,9 +352,17 @@ def _prices(source) -> list[tuple[int, Price]]:
     columns: list[str] | None = None
     records: list[tuple[int, Price]] = []
     problems: list[Problem] = []
-    for row in reader:
+    while True:
+        number = reader.line_num + 1  # the line that the row starts on: a quoted cell may run over several
+        where = f"line {number}"
+        try:
+            row = next(reader)
+        except StopIteration:
+            break
+        except csv.Error as error:
+            problems.append(Problem(where, f"is not valid CSV ({error})"))
+            break
         cells = [cell.strip() for cell in row]
-        where = f"line {reader.line_num}"
         if not any(cells):
             continue
         if columns is None:
@@ -311,7 +379,7 @@ def _prices(source) -> list[tuple[int, Price]]:
             problems.append(Problem(f"{where}: price", f"must be a number, not {values['price']!r}"))
             continue
         try:
-            records.append((reader.line_num, Price(values["asset"], values["at"], float(values["price"]))))
+            records.append((number, Price(values["asset"], values["at"], float(values["price"]))))
         except Refused as refused:
             problems.append(Problem(f"{where}: {refused.field}", refused.message))
     _refuse(source, problems)
@@ -324,8 +392,15 @@ def _prices(source) -> list[tuple[int, Price]]:
 def replay(recorded: Recorded, journal: Journal, at_once: bool = False) -> Replayed:
     """Replay a recorded day into a journal: look at the clock every `step` from the day's
     start to its end, or once at its end with `at_once`, and each time record and join
-    what is known by then. Replaying into a journal that already holds the day adds nothing."""
+    what is known by then. Replaying into a journal that already holds the day adds nothing.
+
+    A journal can take one day after another. Returns and events are judged for the day's
+    own decisions only: its prices and items say nothing about a decision of another day.
+    A day whose decisions the journal holds differently is refused before anything is written."""
     day = recorded.day
+    for decision in recorded.decisions:
+        journal.holds(decision)
+    own = [decision.id for decision in recorded.decisions]
     looks = [day.end]
     if not at_once:
         step = timedelta(seconds=seconds(day.step))
@@ -344,10 +419,11 @@ def replay(recorded: Recorded, journal: Journal, at_once: bool = False) -> Repla
         last = join_fills(journal, [fill for fill in recorded.fills if fill.at <= now])
         last += join_labels(journal, [label for label in recorded.labels if label.at <= now])
         for returns in day.returns:
-            last += join_returns(journal, prices, returns.horizon, until=now, agents=returns.agents)
+            last += join_returns(journal, prices, returns.horizon, until=now, agents=returns.agents, decisions=own)
         for event in day.events:
-            rule = EventRule(event.name, event.horizon, tuple(event.sources), event.move)
-            last += join_events(journal, rule, until=now, items=items, prices=prices, agents=event.agents)
+            last += join_events(
+                journal, event.rule(), until=now, items=items, prices=prices, agents=event.agents, decisions=own
+            )
         outcomes += last.added
         differs.update(dict.fromkeys(last.differs))
     return Replayed(decisions, outcomes, last.waiting, last.without, tuple(differs))
