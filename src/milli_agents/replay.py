@@ -16,11 +16,8 @@ simulator's work, in a later step.
 
 from __future__ import annotations
 
-import csv
 import dataclasses
 import difflib
-import io
-import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -67,16 +64,15 @@ from .outcomes import (
     join_returns,
     one_name_for,
 )
+from .rows import NUMBER, csv_rows, json_rows, refuse
 
 _FILES = ("day.yaml", "decisions.jsonl", "prices.csv", "items.jsonl", "fills.jsonl", "labels.jsonl")
 _STEMS = {name.rpartition(".")[0]: name for name in _FILES}
 _LOOKS_LIKE_DATA = (".yaml", ".yml", ".csv", ".jsonl", ".json")
 _LEFT_BESIDE = (".", "~$")  # how the names start that systems and editors leave beside a file: ._x, .#x, ~$x
 _COPY = re.compile(r"( \([0-9]+\)|[ _-]copy|[ _-][0-9]+)$")  # what a second copy of a file gets after its name
-_MOST_PROBLEMS = 20  # of one file that are listed; the rest are counted
 _MOST_LOOKS = 100_000  # at the clock, in one replay
 _LONGEST = "5200w"  # a step or a horizon: a hundred years
-_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 def _moment(value: Any) -> datetime:
@@ -230,15 +226,15 @@ def load_day(folder: str | Path, name: str | None = None) -> Recorded:
                 Problem(f"line {number}", f"is a second decision by {decision}: the first is on line {first}")
             )
         seen.setdefault(decision.id, number)
-    _refuse(folder / "decisions.jsonl", problems)
+    refuse(folder / "decisions.jsonl", problems)
 
     items = _lines(folder / "items.jsonl", Item)
-    _refuse(folder / "items.jsonl", _twice(items, "item", lambda item: item.id))
+    refuse(folder / "items.jsonl", _twice(items, "item", lambda item: item.id))
     fills = _lines(folder / "fills.jsonl", Fill)
-    _refuse(folder / "fills.jsonl", _twice(fills, "fill", lambda fill: fill.id))
+    refuse(folder / "fills.jsonl", _twice(fills, "fill", lambda fill: fill.id))
     labels = _lines(folder / "labels.jsonl", Label)
     prices = _prices(folder / "prices.csv")
-    _refuse(folder / "prices.csv", _twice(prices, "price", lambda price: (price.asset, price.at), column=""))
+    refuse(folder / "prices.csv", _twice(prices, "price", lambda price: (price.asset, price.at), column=""))
 
     def just(records: list) -> tuple:
         return tuple(record for _, record in records)
@@ -325,13 +321,6 @@ def _day_problem(error: dict) -> Problem:
     return problem
 
 
-def _refuse(source, problems: list[Problem]) -> None:
-    if problems:
-        more = len(problems) - _MOST_PROBLEMS
-        cut = [*problems[:_MOST_PROBLEMS], Problem("", f"and {more} more")] if more > 0 else problems
-        raise ConfigError(source, cut)
-
-
 def _twice(records: list, what: str, key, column: str = ": id") -> list[Problem]:
     """A problem for each record whose key an earlier line of the file already has."""
     first: dict[Any, int] = {}
@@ -348,21 +337,6 @@ def _twice(records: list, what: str, key, column: str = ": id") -> list[Problem]
     return problems
 
 
-class _Twice(ValueError):
-    pass
-
-
-def _no_name_twice(pairs: list[tuple[str, Any]]) -> dict:
-    record = dict(pairs)
-    if len(record) < len(pairs):
-        seen: set[str] = set()
-        for name, _ in pairs:
-            if name in seen:
-                raise _Twice(name)
-            seen.add(name)
-    return record
-
-
 def _lines(source, make, required: bool = False) -> list[tuple[int, Any]]:
     """The records of a file of JSON lines, each with the number of its line. A file that is
     not there has none, unless it is required."""
@@ -372,30 +346,11 @@ def _lines(source, make, required: bool = False) -> list[tuple[int, Any]]:
     needed = [name for name, field in fields.items() if field.default is dataclasses.MISSING]
     records: list[tuple[int, Any]] = []
     problems: list[Problem] = []
-    # A line ends at a line feed, at a carriage return, or at the two together. Not
-    # `splitlines()`: it also ends one at U+2028, U+2029 and U+0085, which JSON takes inside
-    # text as they are. (It takes neither a line feed nor a carriage return there.)
-    for number, text in enumerate(re.split(r"\r\n|\r|\n", file_text(source)), start=1):
-        if not text.strip():
+    for number, record, problem in json_rows(file_text(source)):
+        if problem is not None:
+            problems.append(problem)
             continue
         where = f"line {number}"
-        try:
-            record = json.loads(text, object_pairs_hook=_no_name_twice)
-        except _Twice as twice:
-            problems.append(Problem(f"{where}: {twice}", "is given twice"))
-            continue
-        except RecursionError:
-            problems.append(Problem(where, "is not valid JSON: it is nested too deeply"))
-            continue
-        except ValueError as error:
-            said = (
-                f"{error.msg} at character {error.pos + 1}" if isinstance(error, json.JSONDecodeError) else str(error)
-            )
-            problems.append(Problem(where, f"is not valid JSON ({said})"))
-            continue
-        if not isinstance(record, dict):
-            problems.append(Problem(where, 'must be one {...} with names and values, such as {"at": ...}'))
-            continue
         wrong = [Problem(f"{where}: {name}", "unknown field") for name in record if name not in fields]
         wrong += [Problem(f"{where}: {name}", "is required") for name in needed if name not in record]
         if not wrong:
@@ -404,7 +359,7 @@ def _lines(source, make, required: bool = False) -> list[tuple[int, Any]]:
             except Refused as refused:
                 wrong.append(Problem(f"{where}: {refused.field}", refused.message))
         problems += wrong
-    _refuse(source, problems)
+    refuse(source, problems)
     return records
 
 
@@ -412,34 +367,25 @@ def _prices(source) -> list[tuple[int, Price]]:
     """The prices in a CSV file with the columns asset, at and price, in any order."""
     if not _there(source):
         return []
-    reader = csv.reader(io.StringIO(file_text(source), newline=""))
     columns: list[str] | None = None
     records: list[tuple[int, Price]] = []
     problems: list[Problem] = []
-    while True:
-        number = reader.line_num + 1  # the line that the row starts on: a quoted cell may run over several
+    for number, cells, problem in csv_rows(file_text(source)):
+        if problem is not None:
+            problems.append(problem)
+            break
         where = f"line {number}"
-        try:
-            row = next(reader)
-        except StopIteration:
-            break
-        except csv.Error as error:
-            problems.append(Problem(where, f"is not valid CSV ({error})"))
-            break
-        cells = [cell.strip() for cell in row]
-        if not any(cells):
-            continue
         if columns is None:
             if sorted(cells) != ["asset", "at", "price"]:
                 has = ", ".join(cells)
-                _refuse(source, [Problem(where, f"must name the columns asset, at and price, and has: {has}")])
+                refuse(source, [Problem(where, f"must name the columns asset, at and price, and has: {has}")])
             columns = cells
             continue
         if len(cells) != 3:
             problems.append(Problem(where, f"has {len(cells)} values, and there are 3 columns"))
             continue
         values = dict(zip(columns, cells, strict=True))
-        if not _NUMBER.fullmatch(values["price"]):
+        if not NUMBER.fullmatch(values["price"]):
             problems.append(Problem(f"{where}: price", f"must be a number, not {values['price']!r}"))
             continue
         digits = values["price"].lstrip("+-").lstrip("0")
@@ -451,7 +397,7 @@ def _prices(source) -> list[tuple[int, Price]]:
             records.append((number, Price(values["asset"], values["at"], float(values["price"]))))
         except Refused as refused:
             problems.append(Problem(f"{where}: {refused.field}", refused.message))
-    _refuse(source, problems)
+    refuse(source, problems)
     return records
 
 

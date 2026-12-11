@@ -10,6 +10,12 @@ agents:
   trader:    {model: "milli/mdl_trader"}
   sizing:    {}                      # no model yet: its first round creates one
 
+data:                                # where prices and news come from: none comes with the package
+  market:
+    adapter: synthetic               # synthetic | file | api.   milli-agents data   prints what it gives
+    seed: 7                          # made-up prices, the same on every machine for one seed
+    notes: {}                        # and made-up news notes about them
+
 optimize:
   target: milli                      # milli | local | docker | aws | azure | gcp
   rounds: {max: 12, then_every: 7d, stop_after_no_gain: 2}

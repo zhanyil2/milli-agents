@@ -18,6 +18,7 @@ python -m pip install .
 milli-agents init my-system                      # writes a sample configuration and its own-code file
 milli-agents check my-system/milli-agents.yaml   # says what is wrong, setting by setting
 milli-agents show my-system/milli-agents.yaml    # prints every setting with its default filled in
+milli-agents data                                # says what the sample's data sources give, and under which terms
 milli-agents replay                              # replays the sample day into a journal and prints its digest
 milli-agents journal my-journal.sqlite           # says what a journal file holds, and its digest
 ```
@@ -68,6 +69,40 @@ Rules that hold across settings:
 - A slot must name an agent, and a slot trained by `all_answers` or `grpo` needs that agent to have a model.
 - Rewards come from the built-in list: `pnl_net`, `drawdown_penalty`, `turnover_penalty`, `risk_adjusted`, `outcome_match`, `event_recall`, `false_alarm`, `lateness`, `invalid_answer`.
 - A setting that is unknown, or given twice, is refused. Nothing is silently ignored.
+
+## Data
+
+A `data:` section names where bars and news come from. No data comes with the package, and every source hands over the same two kinds of record whatever it reads: a **bar** (an asset's open, high, low, close and volume over a stretch of time) and a **news item**. Each is stamped with the time it became known, and that is the only time anything later may use it from.
+
+```yaml
+data:
+  market: {adapter: synthetic, seed: 7, notes: {}}
+  mine:   {adapter: file, path: data/btc-1h.csv, asset: BTC-USD, time_is: open, bar: 1h}
+```
+
+```bash
+milli-agents data                                # the sample's made-up data: how much, from when to when, and its digest
+milli-agents data my-system/milli-agents.yaml    # the same for your sources
+milli-agents data my.yaml --start 2026-01-05T00:00:00Z --end 2026-01-12T00:00:00Z
+```
+
+Each adapter states whose data it reads and the terms it relies on, and `data` prints them. An adapter without that statement cannot be registered, and a test fails for one that is left out of this table.
+
+| Adapter | Whose data | What it relies on |
+|---|---|---|
+| `synthetic` | No one's | The data is made up by this package from the seed you give. It is not market data, and no one else's data is in it. |
+| `file` | Yours | The file is yours, or you have the right to use it to test and to train your own models. This package cannot check that. It reads the file where it is, on your machine. |
+| `api` | Yours | The API is yours, or you have the right to use what it answers to test and to train your own models. This package cannot check that. It asks the address you give, from your machine, and sends the key you name to that address and nowhere else. |
+
+An adapter for one named exchange's market-data API is not in this step: which exchange's terms it can rely on is still open.
+
+- **`synthetic`** makes up prices from `seed`, by whole-number arithmetic and SHA-256 only, so one seed gives the same bars, to the bit, on every system. `notes` adds made-up news notes that say which way a price will lean, right as often as `right` says: something for an agent to learn from in a test.
+- **`file`** reads a `.csv` file with a line of column names, or a `.jsonl` file of records. `columns` says which of the file's names is which (`columns: {time: Date, close: "Adj Close"}`), `header` names the columns of a file that has no such line, and `separator` is for a file that uses `;` or a tab. `holds: items` reads news items in place of bars.
+- **`api`** asks one address once for each pull, with the parameters under `params` and the stretch of time under the names that `window` gives, and reads the JSON it answers: `records` says where the list is (`data.rows`), and `fields` names the values of records that are lists. The key is read from the environment variable that `key_env` names and is never written in a file or a message. It is sent only to the address given: a redirect is not followed.
+
+**When a bar became known.** A file or an API says when each bar *was*; when it *became known* has to be said. So `time_is` is required: `close` when a row's time is the bar's close, `open` when it is its open, with `bar` for its length (a bar that opened at 09:00 with `bar: 1h` is known at 10:00, and never at 09:00). `delay` adds what the feed took to publish. Times are written with a zone, or the source says one (`zone: "+00:00"`), or they are counted since 1970 (`times: seconds`, `milliseconds`, `microseconds`). A bar that has not closed by the time an API is asked is not handed over, whatever the API sends.
+
+A row that cannot be read is refused with its file, its line and the file's own name for the column. Two rows for one bar that do not agree are refused; the same row twice counts once. Not read in this step: Parquet and Excel files, time zones by name (`Europe/Paris`), numbers with a decimal comma, and an API that needs more than one request or a signed request.
 
 ## The journal
 
