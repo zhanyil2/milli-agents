@@ -122,7 +122,7 @@ A recorded day is a folder:
 | `fills.jsonl` | `id`, `decision`, `at`, `quantity` (below zero for a sale), `price`, and optionally `fee` |
 | `labels.jsonl` | `name`, `value`, `at`, and either `decision` or `asset` with `start` and `end` (and optionally `agent`) |
 
-Only `day.yaml` and `decisions.jsonl` are required. Every time is written with its zone, like `2026-01-05T04:00:00Z`. A wrong line is refused with its file, its line and its field named, and an unknown field or a name given twice is refused too.
+Only `day.yaml` and `decisions.jsonl` are required. The records of a file may come in any order, and a record dated after the day's `end` is not used. Every time is written with its zone, like `2026-01-05T04:00:00Z`. A wrong line is refused with its file, its line and its field named, and an unknown field or a name given twice is refused too.
 
 The replay is a check of the journal and its joiners. It does not run agents against a market: that is the simulator, in a later step.
 

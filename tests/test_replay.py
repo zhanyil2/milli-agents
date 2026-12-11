@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from fractions import Fraction
 from importlib import resources
 from pathlib import Path
@@ -24,7 +25,7 @@ import sample_day_maker
 
 from milli_agents.cli import main
 from milli_agents.config import ConfigError
-from milli_agents.journal import Journal, decision_id
+from milli_agents.journal import Journal, JournalError, decision_id, utc
 from milli_agents.replay import load_day, replay, sample_day
 
 pytestmark = pytest.mark.portability
@@ -94,6 +95,65 @@ def test_the_journal_is_the_same_however_often_the_clock_is_looked_at():
         replay(recorded, journal, at_once=True)
         exports.add(journal.export())
     assert len(exports) == 1 and exports.pop().encode("ascii") == GOLDEN.read_bytes()
+
+
+def test_the_records_of_a_day_may_be_listed_in_any_order(day):
+    for name in ("decisions.jsonl", "items.jsonl", "fills.jsonl", "labels.jsonl", "prices.csv"):
+        lines = (day / name).read_text(encoding="utf-8").splitlines()
+        head, body = (lines[:1], lines[1:]) if name == "prices.csv" else ([], lines)
+        (day / name).write_text("\n".join([*head, *reversed(body)]) + "\n", encoding="utf-8", newline="\n")
+    with Journal() as journal:
+        replay(load_day(day), journal)
+        assert journal.digest() == DIGEST
+    with Journal() as journal:
+        replay(load_day(day), journal, at_once=True)
+        assert journal.digest() == DIGEST
+
+
+def test_nothing_from_after_the_day_s_end_is_used(day):
+    first = load_day(day).decisions[0]
+    late = "2026-01-06T06:00:01Z"
+    with (day / "fills.jsonl").open("a", encoding="utf-8", newline="\n") as fills:
+        fills.write(json.dumps({"id": "f-late", "decision": first.id, "at": late, "quantity": 1, "price": 9.5}) + "\n")
+    with (day / "labels.jsonl").open("a", encoding="utf-8", newline="\n") as labels:
+        labels.write(json.dumps({"name": "audit", "value": "passed", "at": late, "decision": first.id}) + "\n")
+    with (day / "items.jsonl").open("a", encoding="utf-8", newline="\n") as items:
+        items.write(json.dumps({"id": "n-late", "at": late, "source": "exchange_notice", "asset": "BTC-USD"}) + "\n")
+    with (day / "prices.csv").open("a", encoding="utf-8", newline="\n") as prices:
+        prices.write(f"BTC-USD,{late},1.00\nETH-USD,2026-01-07T00:00:00Z,1.00\n")
+    for at_once in (False, True):
+        with Journal() as journal:
+            done = replay(load_day(day), journal, at_once=at_once)
+            assert journal.digest() == DIGEST
+            assert (done.waiting, done.without, done.differs) == (8, (), ())
+
+
+def test_at_each_look_the_journal_holds_what_was_known_by_then_and_no_more(day):
+    # The replay is stopped part-way by a decision that the journal holds differently. What
+    # it had written by then is the golden journal up to the look before, and nothing later.
+    # The file lists the decisions latest first, which must not matter.
+    lines = (day / "decisions.jsonl").read_text(encoding="utf-8").splitlines()
+    (day / "decisions.jsonl").write_text("\n".join(reversed(lines)) + "\n", encoding="utf-8", newline="\n")
+    recorded = load_day(day)
+    stop = recorded.decisions[30]
+    look_before = stop.at - timedelta(hours=1)
+    assert stop.at == utc("2026-01-05T14:00:00Z") and recorded.day.step == "1h"
+    with Journal() as journal:
+        journal.record(dataclasses.replace(stop, answer="another answer"))
+        with pytest.raises(JournalError, match="never rewritten"):
+            replay(recorded, journal)
+        known = [
+            (line["id"], outcome["kind"], outcome["name"])
+            for line in golden()
+            for outcome in line["outcomes"]
+            if utc(outcome["at"]) <= look_before
+        ]
+        assert len(known) > 20
+        assert sorted((o.decision, o.kind, o.name) for o in journal.outcomes()) == sorted(known)
+        assert all(decision.at <= stop.at for decision in journal.decisions())
+        assert {decision.id for decision in journal.decisions() if decision.at < stop.at} == {
+            line["id"] for line in golden() if utc(line["at"]) < stop.at
+        }
 
 
 def test_replaying_again_adds_nothing(tmp_path):
@@ -326,6 +386,14 @@ def test_every_wrong_line_of_a_file_is_listed_and_a_long_list_is_cut(day):
     assert problems[20].message == "and 10 more"
 
 
+def test_a_line_nested_too_deeply_is_refused_by_its_number(day):
+    with (day / "items.jsonl").open("a", encoding="utf-8", newline="\n") as items:
+        items.write("[" * 100_000 + "]" * 100_000 + "\n")
+    problem = refused(day)
+    assert problem.source.name == "items.jsonl"
+    assert [(p.field, "nested too deeply" in p.message) for p in problem.problems] == [("line 4", True)]
+
+
 def test_a_second_decision_by_the_same_agent_at_the_same_time_is_refused(day):
     lines = (day / "decisions.jsonl").read_text(encoding="utf-8").splitlines()
     (day / "decisions.jsonl").write_text("\n".join([*lines, lines[0]]) + "\n", encoding="utf-8", newline="\n")
@@ -364,6 +432,14 @@ def test_replay_prints_what_it_found(capsys):
     assert "waiting for later data: 8" in captured.out
     assert f"digest: {DIGEST}" in captured.out
     assert "could not be joined" not in captured.out
+
+
+def test_replay_lists_ten_of_what_could_not_be_joined_and_counts_the_rest(day, capsys):
+    (day / "prices.csv").unlink()
+    assert main(["replay", str(day)]) == 0
+    out = capsys.readouterr().out
+    assert "could not be joined: 64" in out and "and 54 more" in out
+    assert out.count("no price newer than") == 10
 
 
 def test_replay_into_a_file_then_read_and_export_it(day, tmp_path, capsys):

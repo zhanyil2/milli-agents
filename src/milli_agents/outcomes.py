@@ -286,6 +286,16 @@ class _Tally:
         return Joined(added, self.already, self.waiting, tuple(self.without), tuple(self.differs))
 
 
+def _first_known(record: Fill | Label) -> tuple:
+    """Puts records in the order they became known. Two that became known at the same moment
+    come in an order that does not depend on the order they were given in, so that the one
+    of two disagreeing records that is kept does not depend on it either."""
+    if isinstance(record, Fill):
+        return (micro(record.at), record.id, record.decision, record.quantity, record.price, record.fee)
+    window = tuple(micro(edge) for edge in (record.start, record.end) if edge is not None)
+    return (micro(record.at), record.name, canon(record.value), record.decision, record.asset, record.agent, window)
+
+
 def _about_an_asset(journal: Journal, agents: Iterable[str] | None) -> list[Decision]:
     wanted = None if agents is None else {agents} if isinstance(agents, str) else set(agents)
     return [d for d in journal.decisions() if d.asset and (wanted is None or d.agent in wanted)]
@@ -346,7 +356,7 @@ def join_fills(journal: Journal, fills: Iterable[Fill]) -> Joined:
     the journal, or that is dated before its decision, is left out and listed."""
     held = {outcome.name: outcome for outcome in journal.outcomes(kind="fill")}
     tally = _Tally()
-    for fill in sorted(fills, key=lambda fill: (micro(fill.at), fill.id)):
+    for fill in sorted(fills, key=_first_known):
         decision = journal.get(fill.decision)
         if decision is None:
             tally.without.append(f"fill {fill.id}: no decision {fill.decision} in the journal")
@@ -371,7 +381,7 @@ def join_labels(journal: Journal, labels: Iterable[Label]) -> Joined:
     by_id = {decision.id: decision for decision in decisions}
     held = {(outcome.decision, outcome.name): outcome for outcome in journal.outcomes(kind="label")}
     tally = _Tally()
-    for label in sorted(labels, key=lambda label: (micro(label.at), label.name, label.decision, label.asset)):
+    for label in sorted(labels, key=_first_known):
         if label.decision:
             labelled = [by_id[label.decision]] if label.decision in by_id else []
             if not labelled:
