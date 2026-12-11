@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from datetime import UTC, date, datetime, timedelta, timezone
 
@@ -225,6 +226,26 @@ def test_a_file_that_is_not_a_journal_is_refused_and_left_alone(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "short.sqlite", "theirs.sqlite"]
 
 
+def test_another_program_s_database_is_not_a_journal_whatever_it_holds(tmp_path):
+    named_alike = tmp_path / "named-alike.sqlite"  # tables with the journal's names, and not its mark
+    db = sqlite3.connect(named_alike)
+    db.execute("CREATE TABLE decisions (id)")
+    db.execute("CREATE TABLE outcomes (id)")
+    db.commit()
+    db.close()
+    marked_alike = tmp_path / "marked-alike.sqlite"  # the journal's mark, and none of its tables
+    db = sqlite3.connect(marked_alike)
+    db.execute(f"PRAGMA application_id = {0x4D4C4A31}")
+    db.execute("CREATE TABLE other (x)")
+    db.commit()
+    db.close()
+    for path in (named_alike, marked_alike):
+        before = path.read_bytes()
+        with pytest.raises(JournalError, match="not a milli-agents journal"):
+            Journal(path)
+        assert path.read_bytes() == before
+
+
 def test_a_journal_from_a_newer_version_is_refused(tmp_path):
     path = tmp_path / "j.sqlite"
     with Journal(path) as journal:
@@ -273,6 +294,75 @@ def test_a_journal_that_could_not_be_opened_holds_no_file(tmp_path):
         Journal(notes)
     notes.unlink()
     assert not notes.exists()
+
+
+@pytest.fixture
+def opened(monkeypatch) -> list:
+    """Every connection made from here on, so that a test can ask whether each was closed.
+    Linux and macOS let an open file be deleted, so deleting it shows this on Windows only."""
+    made, connect = [], sqlite3.connect
+
+    def remembering(*args, **kwargs):
+        made.append(connect(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(sqlite3, "connect", remembering)
+    return made
+
+
+def closed(connection) -> bool:
+    try:
+        connection.execute("SELECT 1")
+    except sqlite3.ProgrammingError:
+        return True
+    return False
+
+
+def test_closing_a_journal_closes_its_file(tmp_path, opened):
+    with Journal(tmp_path / "j.sqlite") as journal:
+        journal.record(decided())
+        assert [closed(connection) for connection in opened] == [False]
+    assert [closed(connection) for connection in opened] == [True]
+    journal = Journal()
+    journal.close()
+    assert closed(opened[-1])
+
+
+def test_a_file_that_was_refused_is_closed(tmp_path, opened):
+    notes = tmp_path / "notes.txt"
+    notes.write_text("not a database\n" * 100, encoding="utf-8")
+    theirs = tmp_path / "theirs.sqlite"
+    db = sqlite3.connect(theirs)
+    db.execute("CREATE TABLE theirs (x)")
+    db.commit()
+    db.close()
+    newer = tmp_path / "newer.sqlite"
+    Journal(newer).close()
+    db = sqlite3.connect(newer)
+    db.execute("PRAGMA user_version = 99")
+    db.commit()
+    db.close()
+    for path in (notes, theirs, newer):
+        opened.clear()
+        with pytest.raises(JournalError):
+            Journal(path)
+        assert [closed(connection) for connection in opened] == [True], path.name
+
+
+def test_a_file_that_may_not_be_written_is_refused_and_closed(tmp_path, opened):
+    path = tmp_path / "read-only.sqlite"
+    path.touch()
+    path.chmod(0o444)
+    try:
+        if os.access(path, os.W_OK):
+            pytest.skip("this user may write any file")
+        with pytest.raises(JournalError, match="cannot be opened") as refused:
+            Journal(path)
+        assert str(path) in str(refused.value)
+        assert [closed(connection) for connection in opened] == [True]
+        assert path.read_bytes() == b""
+    finally:
+        path.chmod(0o644)
 
 
 # ----------------------------------------------------------------- outcomes

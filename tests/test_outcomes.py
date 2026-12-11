@@ -165,6 +165,14 @@ def test_who_gets_a_return():
         assert [(o.name, o.at, o.value["return"]) for o in mine] == [("2h", at(2), 0.5), ("4h", at(4), 0.25)]
 
 
+def test_one_agent_may_be_named_without_a_list():
+    news = decided(0, agent="news")
+    with journal_with(decided(0), news) as journal:
+        assert join_returns(journal, [P(0, 100.0), P(4, 125.0)], "4h", agents="news") == Joined(added=1)
+        assert join_events(journal, BY_ITEM, until=at(4), agents="news") == Joined(added=1)
+        assert {outcome.decision for outcome in journal.outcomes()} == {news.id}
+
+
 def test_a_recorded_return_is_kept_when_the_data_changes():
     with journal_with(decided(0)) as journal:
         join_returns(journal, [P(0, 100.0), P(4, 125.0)], "4h")
@@ -299,6 +307,18 @@ def test_two_copies_of_a_fill_in_one_batch_must_agree():
         assert journal.outcomes()[0].value["price"] in (100.0, 101.0) and len(journal.outcomes()) == 1
 
 
+def test_the_fill_known_first_is_recorded_in_whatever_order_they_are_given():
+    d = decided(0)
+    first, later = F("f-1", d, second=1, price=100.0), F("f-1", d, second=2, price=101.0)
+    at_the_same_moment = F("f-1", d, second=1, price=99.0)
+    for fills in ([first, later, at_the_same_moment], [at_the_same_moment, later, first], [later, first]):
+        with journal_with(d) as journal:
+            done = join_fills(journal, fills)
+            assert (done.added, len(done.differs)) == (1, len(fills) - 1)
+            kept = 99.0 if at_the_same_moment in fills else 100.0
+            assert [(o.at, o.value["price"]) for o in journal.outcomes()] == [(at(0, second=1), kept)]
+
+
 def test_a_fill_names_no_account():
     # Journals are uploaded for training. What is not in a fill cannot be uploaded with it.
     assert [f.name for f in dataclasses.fields(Fill)] == ["id", "decision", "at", "quantity", "price", "fee"]
@@ -336,6 +356,19 @@ def test_a_label_known_before_the_decision_is_not_an_outcome():
         assert any("no decision" in line for line in done.without) and len(done.without) == 2
         assert journal.outcomes() == []
         assert join_labels(journal, [Label("review", "kept", at(4), decision=d.id)]) == Joined(added=1)
+
+
+def test_the_label_known_first_is_recorded_in_whatever_order_they_are_given():
+    d = decided(0)
+    first = Label("review", "kept", at(5), decision=d.id)
+    later = Label("review", "dropped", at(6), decision=d.id)
+    at_the_same_moment = Label("review", "dropped", at(5), decision=d.id)
+    for labels in ([first, later, at_the_same_moment], [at_the_same_moment, later, first], [later, first]):
+        with journal_with(d) as journal:
+            done = join_labels(journal, labels)
+            assert (done.added, len(done.differs)) == (1, len(labels) - 1)
+            kept = "dropped" if at_the_same_moment in labels else "kept"
+            assert [(o.at, o.value) for o in journal.outcomes()] == [(at(5), kept)]
 
 
 def test_a_recorded_label_is_kept():
