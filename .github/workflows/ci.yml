@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / python ${{ matrix.python }} / ${{ matrix.set }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # A macOS minute costs about ten times a Linux minute, so macOS and Windows run the
+        # tests marked `portability` and Linux runs them all. Today every test has the mark.
+        # When the first one without it arrives (training needs a GPU or minutes), add a
+        # nightly run of the full suite on all three, in a concurrency group of its own.
+        include:
+          - { os: ubuntu-latest, python: "3.11", set: full }
+          - { os: ubuntu-latest, python: "3.13", set: full }
+          - { os: macos-latest, python: "3.12", set: portability }
+          - { os: windows-latest, python: "3.12", set: portability }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # Installed as a wheel, not in place, so a file missing from the package fails here.
+      - name: Install
+        run: python -m pip install ".[dev]"
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Tests
+        shell: bash
+        env:
+          SET: ${{ matrix.set }}
+        run: |
+          if [ "$SET" = "portability" ]; then
+            python -m pytest -m portability
+          else
+            python -m pytest
+          fi
