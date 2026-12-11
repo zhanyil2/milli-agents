@@ -1,0 +1,17 @@
+# One recorded day of a sample system: what three agents decided, hour by hour, on two
+# made-up price paths, and what became known afterwards. No market data is bundled.
+#   milli-agents replay              replays this day and prints the journal's digest
+start: "2026-01-05T00:00:00Z"
+end: "2026-01-06T06:00:00Z"          # six hours past the day, so its last outcomes can be known
+step: 1h                             # how often the replay looks at the clock
+
+returns:                             # the market's move from each decision to a horizon
+  - {horizon: 4h, agents: [sentiment, news]}
+  - {horizon: 24h, agents: [trader]}
+
+events:                              # what counts as a confirmed event: the user's own rule
+  - name: confirmed
+    horizon: 4h
+    sources: [exchange_notice]       # a later item from a named source,
+    move: 0.03                       # or a price move of 3% or more
+    agents: [news]

@@ -1,4 +1,4 @@
-"""The command line: `milli-agents check | show | init`."""
+"""The command line: `milli-agents check | show | init | replay | journal`."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, dump_yaml, load_config
+from .journal import KINDS, Journal, JournalError, digest_of, stamp
+from .replay import load_day, replay, sample_day
 
 SAMPLE = ("milli-agents.yaml", "my_rl/policy.py")
 
@@ -122,6 +124,62 @@ def _init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _counts(counts: dict[str, int]) -> None:
+    by_kind = ", ".join(f"{kind}s {counts[kind]}" for kind in KINDS)
+    print(f"  decisions: {counts['decisions']}")
+    print(f"  outcomes: {sum(counts[kind] for kind in KINDS)} ({by_kind})")
+
+
+def _replay(args: argparse.Namespace) -> int:
+    recorded = load_day(args.folder) if args.folder is not None else sample_day()
+    with Journal(args.journal) as journal:
+        done = replay(recorded, journal)
+        with journal.reading():
+            counts, digest = journal.counts(), journal.digest()
+    print(f"Replayed {recorded.name}, {stamp(recorded.day.start)} to {stamp(recorded.day.end)}.")
+    _counts(counts)
+    print(f"  new this time: {done.decisions} decisions, {done.outcomes} outcomes")
+    print(f"  waiting for later data: {done.waiting}")
+    lists = (
+        ("could not be joined", done.without),
+        ("not what the journal recorded, which was kept as recorded", done.differs),
+    )
+    for title, lines in lists:
+        if lines:
+            print(f"  {title}: {len(lines)}")
+            for line in lines[:10]:
+                print(f"    {line}")
+            if len(lines) > 10:
+                print(f"    and {len(lines) - 10} more")
+    print(f"  digest: {digest}")
+    return 1 if done.differs else 0
+
+
+def _journal(args: argparse.Namespace) -> int:
+    # Read as one state, so that the digest printed is the hash of the lines written even
+    # while another program is adding to the journal.
+    with Journal(args.file, create=False) as journal, journal.reading():
+        counts, lines = journal.counts(), journal.export()
+    digest = digest_of(lines)
+    if args.export is not None:
+        # Written here, not printed for the shell to redirect: Windows would turn each line
+        # end into two characters, and the file's hash would no longer be the digest.
+        try:
+            with args.export.open("xb") as export:
+                export.write(lines.encode("ascii"))
+        except FileExistsError:
+            print(f"already exists: {args.export}. Nothing was written.", file=sys.stderr)
+            return 2
+        except OSError as error:
+            print(f"cannot write {args.export}: {error.strerror or type(error).__name__}", file=sys.stderr)
+            return 2
+        print(f"wrote {args.export}")
+    print(f"{args.file}")
+    _counts(counts)
+    print(f"  digest: {digest}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # A path, or a value quoted in a refusal, can hold a character that a console with a
     # narrow encoding cannot show. It then shows an escape and the program goes on.
@@ -145,10 +203,18 @@ def main(argv: list[str] | None = None) -> int:
     init = commands.add_parser("init", help="write a sample configuration into a folder")
     init.add_argument("folder", type=Path, nargs="?", default=Path("."))
     init.set_defaults(run=_init)
+    replayed = commands.add_parser("replay", help="replay a recorded day into a journal and print its digest")
+    replayed.add_argument("folder", type=Path, nargs="?", help="a recorded day; left out: the sample day")
+    replayed.add_argument("--journal", type=Path, help="the journal file to write; left out: none is kept")
+    replayed.set_defaults(run=_replay)
+    journal = commands.add_parser("journal", help="say what a journal file holds, and its digest")
+    journal.add_argument("file", type=Path)
+    journal.add_argument("--export", type=Path, metavar="FILE", help="also write the journal as lines of JSON")
+    journal.set_defaults(run=_journal)
 
     args = parser.parse_args(argv)
     try:
         return args.run(args)
-    except ConfigError as refused:
+    except (ConfigError, JournalError) as refused:
         print(refused, file=sys.stderr)
         return 2
