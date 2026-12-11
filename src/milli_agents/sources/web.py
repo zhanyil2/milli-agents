@@ -1,7 +1,8 @@
 """One GET, for the adapters that ask an API.
 
-What it will not do: follow a redirect (a key goes only to the address that was given), read
-an answer without end, or wait without end. What it says when a request fails never holds
+What it will not do: follow a redirect (a key goes only to the address that was given), ask
+this machine through a proxy (which would be handed the key), read an answer without end, or
+wait without end. What it says when a request fails never holds
 the address or its parameters, which may carry a key; the adapter adds what may be shown.
 """
 
@@ -30,9 +31,14 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 def get(url: str, headers: dict[str, str], *, timeout: float = 30.0, most: int = _MOST) -> bytes:
     """The body of the answer to one GET of `url`. Raises `Unanswered` for anything but a 200."""
     asked = {"Accept": "application/json", "User-Agent": f"milli-agents/{__version__}", **headers}
+    handlers: list = [_NoRedirects]
+    if url[:5].lower() == "http:":
+        # Plain http is for this machine only, and a proxy named in the environment would
+        # be sent the whole request, key and all. Over https a proxy sees the host alone.
+        handlers.append(urllib.request.ProxyHandler({}))
     try:
         request = urllib.request.Request(url, headers=asked, method="GET")
-        with urllib.request.build_opener(_NoRedirects).open(request, timeout=timeout) as answer:
+        with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as answer:
             if answer.status != 200:
                 raise Unanswered(f"answered {answer.status} {http.client.responses.get(answer.status, '')}".rstrip())
             body = answer.read(most + 1)
