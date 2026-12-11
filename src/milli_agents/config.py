@@ -47,6 +47,8 @@ RewardName = Literal[
 ]
 
 # An agent's name becomes part of file names later, so it must be one on every system.
+AGENT_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+AGENT_NAME_RULE = "an agent's name is lower-case letters, digits and _, starts with a letter, at most 32 long"
 _WINDOWS_DEVICES = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
@@ -117,7 +119,7 @@ Duration = Annotated[str, AfterValidator(_duration)]
 Number = Annotated[float, BeforeValidator(_not_bool)]
 Whole = Annotated[int, BeforeValidator(_not_bool)]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-AgentName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,31}$"), AfterValidator(_agent_name)]
+AgentName = Annotated[str, StringConstraints(pattern=f"^{AGENT_NAME.pattern}$"), AfterValidator(_agent_name)]
 
 
 class _Settings(BaseModel):
@@ -455,9 +457,9 @@ def _read(text: str) -> tuple[Any, list[Problem]]:
         loader.dispose()
 
 
-def load_config(path: str | Path) -> Config:
-    """Read and check one configuration file."""
-    path = Path(path)
+def file_text(path: Path) -> str:
+    """The text of a file that a person or another program wrote, or a `ConfigError` that
+    says why it cannot be had."""
 
     def refuse(message: str) -> ConfigError:
         return ConfigError(path, [Problem("", message)])
@@ -469,11 +471,27 @@ def load_config(path: str | Path) -> Config:
     except OSError as error:
         raise refuse(f"the file cannot be read ({error.strerror or type(error).__name__})") from None
     try:
-        # Windows PowerShell's `>` writes UTF-16 with a byte-order mark. The mark that Windows
-        # editors put on a UTF-8 file is skipped by the YAML reader.
-        text = raw.decode("utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8")
+        # Windows PowerShell's `>` writes UTF-16 with a byte-order mark, and Windows editors
+        # and spreadsheets put a mark on a UTF-8 file. Neither mark is part of the text.
+        return raw.decode("utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig")
     except UnicodeDecodeError:
         raise refuse("the file is not UTF-8 text: save it as UTF-8") from None
+
+
+def load_config(path: str | Path) -> Config:
+    """Read and check one configuration file."""
+    path = Path(path)
+    return parse_config(read_settings(path), folder=path.parent, source=path)
+
+
+def read_settings(path: Path) -> dict:
+    """The settings in one YAML file, read by this module's rules and not yet checked.
+    Raises `ConfigError` for a file that cannot be read or is not written as settings."""
+
+    def refuse(message: str) -> ConfigError:
+        return ConfigError(path, [Problem("", message)])
+
+    text = file_text(path)
     try:
         data, problems = _read(text)
     except yaml.YAMLError as error:
@@ -492,7 +510,7 @@ def load_config(path: str | Path) -> Config:
         raise refuse("the file is empty")
     if not isinstance(data, dict):
         raise refuse(f"the file must hold settings (name: value), not {_written(data)}")
-    return parse_config(data, folder=path.parent, source=path)
+    return data
 
 
 def _yaml_message(error: yaml.YAMLError, text: str) -> str:
@@ -668,7 +686,7 @@ def _problem(error: dict) -> Problem:
     elif kind == "literal_error":
         message = f"must be {ctx.get('expected')}, not {given!r}"
     elif kind == "string_pattern_mismatch" and loc[:1] == ("agents",):
-        message = "an agent's name is lower-case letters, digits and _, starts with a letter, at most 32 long"
+        message = AGENT_NAME_RULE
     elif kind in _WANTS_SETTINGS:
         message = "must hold settings (name: value), "
         message += "and nothing is written under it" if given is None else f"not {_written(given)}"
