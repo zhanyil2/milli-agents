@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import timedelta
 from fractions import Fraction
 from importlib import resources
@@ -23,6 +24,7 @@ from pathlib import Path
 import pytest
 import sample_day_maker
 
+import milli_agents.replay as replay_module
 from milli_agents.cli import main
 from milli_agents.config import ConfigError
 from milli_agents.journal import Journal, JournalError, canon, decision_id, stamp, utc
@@ -670,6 +672,141 @@ def test_other_files_in_the_folder_are_left_alone(day):
     (day / "export.csv").write_text("a,b\n", encoding="utf-8")
     problem = refused(day)
     assert problem.source.name == "export.csv" and "not a file of a recorded day" in str(problem)
+    assert "did you mean" not in str(problem)
+
+
+def test_the_replay_looks_at_the_clock_every_step_and_holds_nothing_from_after_it(day, monkeypatch):
+    recorded = load_day(day)
+    seen = []
+    real = replay_module.join_returns
+
+    def looking(journal, prices, horizon, *, until, **more):
+        seen.append((until, journal.counts()["decisions"], max((price.at for price in prices), default=until)))
+        return real(journal, prices, horizon, until=until, **more)
+
+    monkeypatch.setattr(replay_module, "join_returns", looking)
+    with Journal() as journal:
+        replay(recorded, journal)
+    assert sorted({until for until, _, _ in seen}) == [recorded.day.start + timedelta(hours=n) for n in range(31)]
+    for until, held, newest in seen:
+        assert held == sum(decision.at <= until for decision in recorded.decisions)
+        assert newest <= until
+
+
+def test_what_systems_and_editors_leave_beside_a_file_is_left_alone(day):
+    # macOS tar and Finder add ._name for each file; editors and office programs leave lock files.
+    for name in ("._day.yaml", "._prices.csv", "._decisions.jsonl", ".#prices.csv", "~$prices.csv", ".hidden.json"):
+        (day / name).write_bytes(b"\x00\x05\x16\x07 not text")
+    for name in ("raw.csv", "backup.json", ".cache"):
+        (day / name).mkdir()
+    (day / "raw.csv" / "prices.csv").write_text("a,b\n", encoding="utf-8")
+    with Journal() as journal:
+        replay(load_day(day), journal)
+        assert journal.digest() == DIGEST
+
+
+def test_a_journal_s_export_left_in_the_folder_is_not_taken_for_a_misspelt_file(day):
+    (day / "lines.jsonl").write_text("{}\n", encoding="utf-8")
+    problem = refused(day)
+    assert problem.source.name == "lines.jsonl"
+    assert "did you mean" not in str(problem) and "move it out of the folder" in str(problem)
+
+
+def test_a_folder_that_is_not_a_recorded_day_is_said_to_have_no_day_yaml(tmp_path):
+    for name in (".pre-commit-config.yaml", "settings.yaml", "data.csv", "package.json"):
+        (tmp_path / name).write_text("a: 1\n", encoding="utf-8")
+    problem = refused(tmp_path)
+    assert problem.source == tmp_path / "day.yaml" and "was not found" in str(problem)
+
+
+@pytest.mark.parametrize("name", ["items.jsonl", "prices.csv", "fills.jsonl", "labels.jsonl", "decisions.jsonl"])
+def test_one_of_the_day_s_files_that_is_not_a_file_is_refused_and_not_left_out(day, tmp_path, name):
+    # Left out, the day would be replayed without it, and what it writes then is kept for good.
+    (day / name).unlink()
+    (day / name).mkdir()
+    problem = refused(day)
+    assert problem.source == day / name and "is a folder, not a file" in str(problem)
+    (day / name).rmdir()
+    try:
+        (day / name).symlink_to(tmp_path / "not-fetched-yet")
+    except OSError:
+        pytest.skip("this system does not let a test make a link")
+    problem = refused(day)
+    assert problem.source == day / name and "is a link to a file that is not there" in str(problem)
+
+
+def test_one_horizon_written_two_ways_is_refused_when_the_day_is_read(day):
+    change(day / "day.yaml", "  - {horizon: 24h, agents: [trader]}", "  - {horizon: 240m, agents: [trader]}")
+    problems = {p.field: p.message for p in refused(day).problems}
+    assert problems == {"returns.1.horizon": "is the same stretch of time as 4h, in returns.0: write it the same way"}
+
+
+def test_a_day_that_names_a_horizon_otherwise_than_the_journal_is_refused_before_anything_is_written(
+    day, tmp_path, capsys
+):
+    journal = tmp_path / "j.sqlite"
+    morning = part(day, tmp_path / "morning", "2026-01-05T00:00:00Z", "2026-01-05T12:00:00Z")
+    assert main(["replay", str(morning), "--journal", str(journal)]) == 0
+    with Journal(journal, create=False) as held:
+        before = held.export()
+    change(
+        day / "day.yaml",
+        "  - {horizon: 4h, agents: [sentiment, news]}",
+        "  - {horizon: 240m, agents: [sentiment, news]}",
+    )
+    capsys.readouterr()
+    assert main(["replay", str(day), "--journal", str(journal)]) == 2
+    said = capsys.readouterr().err
+    assert str(journal) in said and "under the name '4h'" in said
+    with Journal(journal, create=False) as held:
+        assert held.export() == before
+
+
+def test_a_price_too_long_to_keep_is_refused(day):
+    change(
+        day / "prices.csv",
+        "BTC-USD,2026-01-05T01:00:00Z,",
+        "BTC-USD,2026-01-05T01:00:00Z,9007199254740993\nBTC-USD,2026-01-05T01:00:01Z,",
+    )
+    problems = {p.field: p.message for p in refused(day).problems}
+    assert list(problems) == ["line 4: price"] and "exactly" in problems["line 4: price"]
+
+
+def test_a_name_given_twice_at_the_end_of_a_long_line_is_found_at_once(day):
+    names = ", ".join(f'"k{n}": {n}' for n in range(60_000))
+    (day / "fills.jsonl").write_text("{" + names + ', "k59999": 0}\n', encoding="utf-8")
+    began = time.monotonic()
+    problems = [(p.field, p.message) for p in refused(day).problems]
+    assert problems == [("line 1: k59999", "is given twice")]
+    assert time.monotonic() - began < 10  # it took half a minute when each name was counted
+
+
+def test_lines_that_end_as_an_old_mac_ended_them_are_read(day):
+    lines = (day / "decisions.jsonl").read_bytes().decode("utf-8").splitlines()
+    (day / "decisions.jsonl").write_bytes("\r".join(lines).encode("utf-8") + b"\r")
+    assert len(load_day(day).decisions) == 48
+    lines[4] = lines[4][:-1]
+    (day / "decisions.jsonl").write_bytes("\r".join(lines).encode("utf-8"))
+    assert [p.field for p in refused(day).problems] == ["line 5"]
+
+
+@pytest.mark.parametrize("command", ["replay", "journal"])
+def test_a_command_reads_the_counts_and_the_digest_as_one_state(day, tmp_path, capsys, monkeypatch, command):
+    path = tmp_path / "j.sqlite"
+    assert main(["replay", str(day), "--journal", str(path)]) == 0
+    inside = []
+    for name in ("counts", "export"):
+        real = getattr(Journal, name)
+
+        def looking(self, *args, _real=real, _name=name, **kwargs):
+            inside.append((_name, self._db.in_transaction))
+            return _real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Journal, name, looking)
+    arguments = ["replay", str(day), "--journal", str(path)] if command == "replay" else ["journal", str(path)]
+    assert main(arguments) == 0
+    assert ("counts", True) in inside and ("export", True) in inside
+    assert all(within for _, within in inside[-2:])
 
 
 def part(day: Path, folder: Path, start: str, end: str) -> Path:

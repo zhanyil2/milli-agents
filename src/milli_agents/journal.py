@@ -40,7 +40,7 @@ _NEW = (frozenset(), 0, 0)  # the state of a file that holds nothing yet
 # spellings differently from one version of Python to the next.
 _TIME = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
-    r"(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(Z|[+-][0-9]{2}:[0-9]{2})?)?"
+    r"(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?(Z|[+-][0-9]{2}(?::?[0-9]{2})?)?)?"
 )
 _SCHEMA = """
 CREATE TABLE decisions (
@@ -91,18 +91,19 @@ def _written_time(text: str) -> datetime | None:
     if not match:
         return None
     year, month, day, hour, minute, second, fraction, zone = match.groups()
-    if fraction is not None and len(fraction) > 6:
+    if fraction is not None and fraction[6:].strip("0"):
         # Cut short, two moments could become one, and two decisions with them.
         raise ValueError("has more than 6 digits after the seconds: a journal keeps times to the microsecond")
     if zone in (None, "Z"):
         offset = UTC if zone else None
     else:
-        hours, minutes = int(zone[1:3]), int(zone[4:6])
+        # +05:30, +0530 as `date +%z` writes it, or +05 as PostgreSQL does
+        hours, minutes = int(zone[1:3]), int(zone[-2:]) if len(zone) > 3 else 0
         if hours > 23 or minutes > 59:
             return None
         offset = timezone(timedelta(hours=hours, minutes=minutes) * (-1 if zone[0] == "-" else 1))
     try:
-        micros = int((fraction or "").ljust(6, "0"))
+        micros = int((fraction or "")[:6].ljust(6, "0"))
         return datetime(
             int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0), micros, offset
         )
@@ -314,6 +315,11 @@ class Journal:
             self._db.close()
             raise
 
+    @property
+    def name(self) -> str:
+        """What a refusal calls this journal: its file, or `The journal` when it is kept in memory."""
+        return self._name
+
     def __enter__(self) -> Journal:
         return self
 
@@ -408,7 +414,7 @@ class Journal:
             held = self._db.execute(f"{self._DECISION} WHERE id = ?", (decision.id,)).fetchone()
         if held is not None and tuple(held) != self._row(decision):
             raise JournalError(
-                f"{decision}: the journal already holds a decision for this agent, asset and time, "
+                f"{self._name}: {decision}: it already holds a decision for this agent, asset and time, "
                 "and it is not this one. A journal is never rewritten"
             )
         return held is not None
@@ -449,8 +455,10 @@ class Journal:
             for outcome in outcomes:
                 held = self._db.execute(f"{self._DECISION} WHERE id = ?", (outcome.decision,)).fetchone()
                 if held is None:
-                    raise JournalError(f"{outcome.kind} {outcome.name}: no decision {outcome.decision} in the journal")
-                about = f"{self._decision(held)}: {outcome.kind} {outcome.name}"
+                    raise JournalError(
+                        f"{self._name}: {outcome.kind} {outcome.name}: it holds no decision {outcome.decision}"
+                    )
+                about = f"{self._name}: {self._decision(held)}: {outcome.kind} {outcome.name}"
                 row = (micro(outcome.at), canon(outcome.value))
                 if row[0] < held[0]:
                     raise JournalError(f"{about} is dated {stamp(outcome.at)}, before its decision")

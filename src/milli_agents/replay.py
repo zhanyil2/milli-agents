@@ -46,6 +46,7 @@ from .config import (
     Number,
     Problem,
     Text,
+    _At,
     _problem,
     _Settings,
     file_text,
@@ -53,10 +54,25 @@ from .config import (
     seconds,
 )
 from .journal import Decision, Journal, Refused, stamp, utc
-from .outcomes import EventRule, Fill, Item, Joined, Label, Price, join_events, join_fills, join_labels, join_returns
+from .outcomes import (
+    EventRule,
+    Fill,
+    Item,
+    Joined,
+    Label,
+    Price,
+    join_events,
+    join_fills,
+    join_labels,
+    join_returns,
+    one_name_for,
+)
 
 _FILES = ("day.yaml", "decisions.jsonl", "prices.csv", "items.jsonl", "fills.jsonl", "labels.jsonl")
+_STEMS = {name.rpartition(".")[0]: name for name in _FILES}
 _LOOKS_LIKE_DATA = (".yaml", ".yml", ".csv", ".jsonl", ".json")
+_LEFT_BESIDE = (".", "~$")  # how the names start that systems and editors leave beside a file: ._x, .#x, ~$x
+_COPY = re.compile(r"( \([0-9]+\)|[ _-]copy|[ _-][0-9]+)$")  # what a second copy of a file gets after its name
 _MOST_PROBLEMS = 20  # of one file that are listed; the rest are counted
 _MOST_LOOKS = 100_000  # at the clock, in one replay
 _LONGEST = "5200w"  # a step or a horizon: a hundred years
@@ -135,6 +151,20 @@ class Day(_Settings):
                     "use a longer step"
                 )
         return step
+
+    @field_validator("returns")
+    @classmethod
+    def _each_horizon_one_way(cls, returns: list[Returns]) -> list[Returns]:
+        # The returns at one horizon go by one name in a journal: 4h and 240m would be two.
+        first: dict[int, tuple[int, str]] = {}
+        for place, entry in enumerate(returns):
+            was = first.setdefault(seconds(entry.horizon), (place, entry.horizon))
+            if was[1] != entry.horizon:
+                raise _At(
+                    (str(place), "horizon"),
+                    f"is the same stretch of time as {was[1]}, in returns.{was[0]}: write it the same way",
+                )
+        return returns
 
     @field_validator("events")
     @classmethod
@@ -232,18 +262,51 @@ def sample_day() -> Recorded:
 def _refuse_strays(folder) -> None:
     """Refuse a file whose name is nearly that of one of a day's files, or that looks like one
     of them. Left alone, `Prices.csv` would be read on a disk that takes it for `prices.csv`
-    (macOS, Windows) and left out without a word on one that does not (Linux)."""
+    (macOS, Windows) and left out without a word on one that does not (Linux).
+
+    What systems and editors leave beside a file is not refused (`._prices.csv` from a Mac's
+    tar, `.#prices.csv`, `~$prices.csv`), nor is a folder inside the folder."""
     try:
-        names = sorted(entry.name for entry in folder.iterdir())
+        entries = sorted(folder.iterdir(), key=lambda entry: entry.name)
     except OSError:
         return  # not a folder that can be listed: the day.yaml that is not found says so
-    for name in names:
-        low = name.casefold()
-        if name in _FILES or not low.endswith(_LOOKS_LIKE_DATA):  # every one of _FILES ends so
+    is_a_day = any(entry.name == "day.yaml" for entry in entries)
+    for entry in entries:
+        name = entry.name
+        if name in _FILES or name.startswith(_LEFT_BESIDE) or not name.casefold().endswith(_LOOKS_LIKE_DATA):
             continue
-        meant = [low] if low in _FILES else difflib.get_close_matches(low, _FILES, n=1, cutoff=0.75)
-        advice = f"did you mean {meant[0]}?" if meant else f"those are {', '.join(_FILES)}. Move it out of the folder"
-        raise ConfigError(folder / name, [Problem("", f"is not a file of a recorded day: {advice}")])
+        meant = _meant(name)
+        if not is_a_day and meant != "day.yaml":
+            continue  # not a recorded day at all: the day.yaml that is not found says so
+        if meant is not None:
+            raise ConfigError(folder / name, [Problem("", f"is not a file of a recorded day: did you mean {meant}?")])
+        if not entry.is_dir():
+            those = ", ".join(_FILES)
+            said = f"is not a file of a recorded day (those are {those}): move it out of the folder"
+            raise ConfigError(folder / name, [Problem("", said)])
+
+
+def _meant(name: str) -> str | None:
+    """The one of a day's files that `name` is nearly the name of, if there is one:
+    `Prices.csv`, `fill.jsonl`, `labels.json`, `decisions (1).jsonl`."""
+    stem = _COPY.sub("", name.casefold().rpartition(".")[0])
+    close = difflib.get_close_matches(stem, list(_STEMS), n=1, cutoff=0.8)
+    return _STEMS[close[0]] if close else None
+
+
+def _there(source) -> bool:
+    """Whether one of a day's files is there to be read. A name that is there and is not a
+    file is refused: left out, the day would be replayed without it, and what a replay
+    writes is kept for good."""
+    if source.is_file():
+        return True
+    if source.is_dir():
+        raise ConfigError(source, [Problem("", "is a folder, not a file")])
+    if getattr(source, "is_symlink", lambda: False)():
+        raise ConfigError(source, [Problem("", "is a link to a file that is not there")])
+    if getattr(source, "exists", lambda: False)():
+        raise ConfigError(source, [Problem("", "is not a file")])
+    return False
 
 
 _SECTIONS = {(): Day, ("returns",): Returns, ("events",): Events}
@@ -292,24 +355,27 @@ class _Twice(ValueError):
 def _no_name_twice(pairs: list[tuple[str, Any]]) -> dict:
     record = dict(pairs)
     if len(record) < len(pairs):
-        names = [name for name, _ in pairs]
-        raise _Twice(next(name for name in record if names.count(name) > 1))
+        seen: set[str] = set()
+        for name, _ in pairs:
+            if name in seen:
+                raise _Twice(name)
+            seen.add(name)
     return record
 
 
 def _lines(source, make, required: bool = False) -> list[tuple[int, Any]]:
     """The records of a file of JSON lines, each with the number of its line. A file that is
     not there has none, unless it is required."""
-    if not required and not source.is_file():
+    if not _there(source) and not required:
         return []
     fields = {field.name: field for field in dataclasses.fields(make)}
     needed = [name for name, field in fields.items() if field.default is dataclasses.MISSING]
     records: list[tuple[int, Any]] = []
     problems: list[Problem] = []
-    # A line ends at a line feed. Not `splitlines()`: it also ends one at U+2028, U+2029 and
-    # U+0085, which JSON takes inside text as they are. (A carriage return before the line
-    # feed is white space to JSON.)
-    for number, text in enumerate(file_text(source).split("\n"), start=1):
+    # A line ends at a line feed, at a carriage return, or at the two together. Not
+    # `splitlines()`: it also ends one at U+2028, U+2029 and U+0085, which JSON takes inside
+    # text as they are. (It takes neither a line feed nor a carriage return there.)
+    for number, text in enumerate(re.split(r"\r\n|\r|\n", file_text(source)), start=1):
         if not text.strip():
             continue
         where = f"line {number}"
@@ -344,7 +410,7 @@ def _lines(source, make, required: bool = False) -> list[tuple[int, Any]]:
 
 def _prices(source) -> list[tuple[int, Price]]:
     """The prices in a CSV file with the columns asset, at and price, in any order."""
-    if not source.is_file():
+    if not _there(source):
         return []
     reader = csv.reader(io.StringIO(file_text(source), newline=""))
     columns: list[str] | None = None
@@ -376,6 +442,11 @@ def _prices(source) -> list[tuple[int, Price]]:
         if not _NUMBER.fullmatch(values["price"]):
             problems.append(Problem(f"{where}: price", f"must be a number, not {values['price']!r}"))
             continue
+        digits = values["price"].lstrip("+-").lstrip("0")
+        if digits.isdigit() and (len(digits) > 16 or int(digits) > 2**53):  # as in a file of JSON lines
+            said = "cannot be kept exactly: a whole number may be at most 2^53 either way"
+            problems.append(Problem(f"{where}: price", said))
+            continue
         try:
             records.append((number, Price(values["asset"], values["at"], float(values["price"]))))
         except Refused as refused:
@@ -398,6 +469,8 @@ def replay(recorded: Recorded, journal: Journal, at_once: bool = False) -> Repla
     day = recorded.day
     for decision in recorded.decisions:
         journal.holds(decision)
+    for returns in day.returns:
+        one_name_for(journal, returns.horizon)
     own = [decision.id for decision in recorded.decisions]
     looks = [day.end]
     if not at_once:

@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from milli_agents.journal import Decision, Journal, JournalError, Outcome, Refused
+from milli_agents.journal import Decision, Journal, JournalError, Outcome, Refused, stamp
 from milli_agents.outcomes import (
     EventRule,
     Fill,
@@ -23,6 +23,7 @@ from milli_agents.outcomes import (
     join_fills,
     join_labels,
     join_returns,
+    one_name_for,
 )
 
 pytestmark = pytest.mark.portability
@@ -614,3 +615,44 @@ def test_a_recorded_return_that_the_data_can_no_longer_give_is_kept_and_counted_
         assert join_returns(journal, [P(0, 100.0), P(9, 125.0)], "4h") == Joined(already=1)
         assert join_returns(journal, [P(0, 100.0)], "4h") == Joined(already=1)
         assert journal.outcomes()[0].value["return"] == 0.25
+
+
+def test_a_return_too_large_for_a_number_is_said_and_not_recorded():
+    journal = journal_with(decided(0), decided(4))
+    joined = join_returns(journal, [P(0, 1e-320), P(1, 1e308), P(4, 100.0), P(5, 101.0)], "1h")
+    assert joined.added == 1
+    assert joined.without == (
+        "trader on BTC-USD at 2026-01-05T00:00:00Z: the return from 1e-320 to 1e+308 is too large to keep as a number",
+    )
+    assert [stamp(outcome.at) for outcome in journal.outcomes()] == ["2026-01-05T05:00:00Z"]
+    assert join_returns(journal, [P(0, 1e-320), P(1, 1e308), P(4, 100.0), P(5, 101.0)], "1h").without == joined.without
+
+
+def test_a_move_too_large_for_a_number_is_said_and_not_recorded():
+    journal = journal_with(decided(0), decided(4))
+    rule = EventRule("jump", "1h", move=0.5)
+    prices = [P(0, 1e-320), P(1, 1e308), P(4, 100.0), P(5, 200.0)]
+    joined = join_events(journal, rule, until=at(6), prices=prices)
+    assert joined.added == 1
+    assert joined.without == (
+        "trader on BTC-USD at 2026-01-05T00:00:00Z: the move from 1e-320 to 1e+308 is too large to keep as a number",
+    )
+    [kept] = journal.outcomes()
+    assert kept.value == {"confirmed": True, "by": "move", "move": 1.0}
+
+
+def test_one_horizon_has_one_name_and_the_refusal_names_the_journal(tmp_path):
+    path = tmp_path / "j.sqlite"
+    with Journal(path) as journal:
+        journal.record(decided(0))
+        join_returns(journal, [P(0, 100.0), P(4, 101.0)], "4h")
+        with pytest.raises(JournalError) as refused:
+            join_returns(journal, [P(0, 100.0), P(4, 101.0)], "240m")
+        assert str(refused.value) == (
+            f"{path} holds returns at this horizon under the name '4h', and '240m' would be a second name for them: "
+            "write the horizon as '4h'"
+        )
+        with pytest.raises(JournalError, match="under the name '4h'"):
+            one_name_for(journal, "240m")
+        one_name_for(journal, "4h")
+        one_name_for(journal, "8h")
