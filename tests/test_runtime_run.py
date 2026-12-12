@@ -853,3 +853,40 @@ def test_the_run_says_how_many_times_the_worth_the_trader_can_hold(tmp_path):
     assert team.most_held == 0.5
     team.members[0].answers = None  # a policy gives the share itself, up to all of the worth
     assert team._most_held() == 1.0
+
+
+class _Starts(Hand):
+    """A hand source that remembers where each pull started."""
+
+    def __init__(self, given_bars, given_items=()):
+        super().__init__(given_bars, given_items)
+        self.starts = []
+
+    def bars(self, start=None, end=None):
+        self.starts.append(start)
+        return super().bars(start, end)
+
+
+def test_paper_pulls_data_at_hand_whole_once_then_from_what_a_state_can_still_show(tmp_path):
+    from milli_agents.sources import NewsItem
+
+    old = [NewsItem(f"e{n}", t("10:00") - timedelta(days=30 + n), "wire", "ETH", title="ETH up") for n in range(3)]
+    quiet = [NewsItem(f"q{n}", t("10:00") - timedelta(days=60 + n), "wire", "", title="quiet") for n in range(3)]
+    late = {"12:00": 50.0, "13:00": 55.0, "14:00": 60.0}  # ETH's first price comes at 12:00
+    env = {"horizon": "1h", "bars_shown": 2, "items_shown": 4}
+    config = loads(tmp_path, {"sentiment": {**SENTIMENT, "env": env}, "trader": {**TRADER, "env": env}})
+    made = []
+    for run in ("backtest", "paper"):
+        source = _Starts(bars("BTC") + bars("ETH", closes=late), old + quiet + ITEMS)
+        journal = Journal()
+        if run == "backtest":
+            backtest(config, tmp_path, journal, t("10:00"), t("14:00"), sources={"hand": source})
+        else:
+            clock = ReplayClock(t("10:00"))
+            paper(config, tmp_path, journal, t("10:00"), t("14:00"), clock=clock, sources={"hand": source})
+            assert source.starts[0] is None  # whole, once
+            assert set(source.starts[1:]) == {t("10:00") - timedelta(days=62)}  # q2, of the items about no one
+        made.append(_decided(journal))
+    assert made[0] == made[1]
+    eth = [d for d in journal.decisions() if d.asset == "ETH" and d.agent == "sentiment"][0]
+    assert eth.seen["items"] == ["e1", "e0", "n2", "n3"]  # its news of a month before, as in a backtest

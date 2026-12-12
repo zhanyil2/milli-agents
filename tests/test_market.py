@@ -46,6 +46,9 @@ def test_a_view_shows_the_items_about_its_asset_or_about_none():
     assert [item.id for item in view.items("BTC")] == ["n1", "n2"]
     assert [item.id for item in view.items("ETH")] == ["n2", "n3"]
     assert [item.id for item in view.items("BTC", last=1)] == ["n2"]
+    assert [item.id for item in view.items("BTC", last=3)] == ["n1", "n2"]  # fewer known than asked: all
+    assert [item.id for item in view.items(last=4)] == ["n1", "n2", "n3"]
+    assert [item["id"] for item in view.state("ETH", items=3)["items"]] == ["n2", "n3"]
     assert [item.id for item in view.items()] == ["n1", "n2", "n3"]
     assert [item.id for item in market().view(t("11:00")).items()] == ["n1"]
 

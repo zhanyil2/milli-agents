@@ -207,7 +207,7 @@ class View:
         if last is None:
             return known
         last = count_of(last, "last", 0)
-        return known[len(known) - last :] if last else []
+        return known[max(len(known) - last, 0) :] if last else []  # all of them, when fewer are known
 
     def state(self, asset: str, bars: int = 24, items: int = 10) -> dict[str, Any]:
         """What was known now about `asset`, as data written one way: the moment, the latest

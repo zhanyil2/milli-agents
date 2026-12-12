@@ -657,3 +657,26 @@ def test_an_adapter_s_relative_base_is_read_beside_the_adapter_only(tmp_path, mo
     written["base_model_name_or_path"] = "../base"  # and beside the adapter, it is read
     (tmp_path / "adapter" / "adapter_config.json").write_text(json.dumps(written))
     assert load_model("adapter", tmp_path, "trader").version.startswith("weights:sha256:")
+
+
+def test_an_onnx_or_weights_model_that_fails_stops_the_run_as_a_model_error(tmp_path):
+    pytest.importorskip("onnxruntime")
+    _onnx(tmp_path / "p.onnx", [[0.0], [1.0], [0.0]], [0.0])
+    policy = load_model("p.onnx", tmp_path, "trader", bars=3)
+
+    class Broken:
+        def run(self, *args, **kwargs):
+            raise RuntimeError("Failed to allocate memory")
+
+    policy.session = Broken()
+    with pytest.raises(ModelError, match="could not answer: RuntimeError: Failed to allocate memory"):
+        policy.answer(ask(answers=None))
+    _tiny(tmp_path / "w")
+    weights = load_model("w", tmp_path, "trader")
+
+    def broken(**given):
+        raise RuntimeError("CUDA out of memory")
+
+    weights.model = broken
+    with pytest.raises(ModelError, match="could not answer: RuntimeError: CUDA out of memory"):
+        weights.answer(ask())
