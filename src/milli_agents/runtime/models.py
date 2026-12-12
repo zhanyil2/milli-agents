@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from milli_rl.features import vector
-from milli_rl.prompts import first_tokens, messages, parse
+from milli_rl.prompts import first_tokens, messages, parse, render
 
 from .. import __version__
 from ..config import KEEP, OUTSIDE_LLMS, model_kind
@@ -453,8 +453,6 @@ class Weights:
                 model = peft.PeftModel.from_pretrained(model, folder, local_files_only=True)
         except (OSError, ValueError) as error:
             raise ModelError(f"{named} cannot be loaded: {' '.join(str(error).split())[:300]}") from None
-        if not getattr(self.tokenizer, "chat_template", None):
-            raise ModelError(f"{named} has no chat template: its tokenizer must say how a conversation is written")
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model = model.to(self.device).eval()
         self.version = f"weights:sha256:{_digest(files)}"
@@ -474,8 +472,7 @@ class Weights:
     def _answer(self, ask: Ask) -> Any:
         torch = self.torch
         said = messages(ask.agent, ask.state, ask.answers or (), ask.position, ask.others)
-        text = self.tokenizer.apply_chat_template(said, tokenize=False, add_generation_prompt=True)
-        enc = self.tokenizer(text, return_tensors="pt", add_special_tokens=False)
+        enc = self.tokenizer(render(self.tokenizer, said), return_tensors="pt", add_special_tokens=False)
         ids, mask = enc["input_ids"].to(self.device), enc["attention_mask"].to(self.device)
         with torch.no_grad():
             if not ask.answers:
