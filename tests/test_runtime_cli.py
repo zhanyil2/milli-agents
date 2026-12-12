@@ -19,7 +19,8 @@ DAY = ("--as-of", "2026-01-20T00:00:00Z", "--for", "1d")
 def sample(tmp_path, capsys):
     assert main(["init", str(tmp_path), "--sample", "two-agents"]) == 0
     written = tmp_path / "milli-agents.yaml"
-    assert f"wrote {written}" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"wrote {written}" in out and f"next: milli-agents backtest {written}" in out
     assert sorted(p.name for p in tmp_path.iterdir()) == ["milli-agents.yaml"]
     return written
 
