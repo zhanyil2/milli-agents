@@ -216,9 +216,15 @@ class Reward(_Settings):
 
 
 class Env(_Settings):
-    fees_bps: Number = Field(5.0, ge=0)
-    slippage_bps: Number = Field(2.0, ge=0)
-    horizon: Duration = "24h"
+    """The replayed market a slot learns on: its costs, and how decisions are spaced and shown."""
+
+    fees_bps: Number = Field(5.0, ge=0)  # of what is traded
+    slippage_bps: Number = Field(2.0, ge=0, lt=10_000)  # how far the price moves against an order
+    horizon: Duration = "24h"  # how long a one-decision episode's outcome runs
+    step: Duration = "1h"  # how far apart two decisions are
+    cash: Number = Field(10_000.0, gt=0, le=1e15)  # what the account begins with
+    bars_shown: Whole = Field(24, ge=1, le=10_000)  # the latest bars an observation shows
+    items_shown: Whole = Field(10, ge=0, le=10_000)  # and the latest news items
 
 
 class _LlmParams(_Settings):
