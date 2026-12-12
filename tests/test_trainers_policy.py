@@ -1,0 +1,261 @@
+"""PPO and SAC for a policy slot, step by step on the replayed market. The tests that train need
+the rl-policy extra; without it they are skipped, with the reason."""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+import extras
+import pytest
+from hand_market import market as hand
+from hand_market import t
+
+from milli_agents.config import Env, Ppo, Reward, Sac
+from milli_agents.journal import utc
+from milli_agents.market import Market
+from milli_agents.sources import Bar
+from milli_rl.scoring import Stretch
+from milli_rl.trainers.policy import features, width
+
+pytestmark = pytest.mark.portability
+
+HOUR = timedelta(hours=1)
+START = utc("2026-01-05T00:00:00Z")
+ENV = Env(step="1h", horizon="2h", bars_shown=3, fees_bps=5, slippage_bps=2)  # a price after the fill
+
+
+def need_extra():
+    extras.need("rl-policy", "torch", "stable_baselines3", "gymnasium", "safetensors")
+
+
+def rising(hours: int = 240, by: float = 0.01) -> Market:
+    """A price that rises by `by` every hour: holding long is all there is to learn."""
+    closes = [100.0 * (1 + by) ** n for n in range(1, hours + 1)]
+    return Market([Bar("AAA", START + (n + 1) * HOUR, close, start=START + n * HOUR) for n, close in enumerate(closes)])
+
+
+def stretch(made, a: int, b: int) -> Stretch:
+    return Stretch(made, "AAA", START + a * HOUR, START + b * HOUR)
+
+
+def ppo(**params) -> Ppo:
+    settings = {"learning_rate": 1e-3, "total_timesteps": 3000, "net_arch": [16, 16], **params}
+    return Ppo(algo="ppo", reward=[Reward(fn="pnl_net")], env=ENV, params=settings)
+
+
+def sac(**params) -> Sac:
+    settings = {"learning_rate": 1e-3, "total_timesteps": 400, "net_arch": [16, 16], **params}
+    return Sac(algo="sac", reward=[Reward(fn="pnl_net")], env=ENV, params=settings)
+
+
+def test_what_a_policy_sees_matches_a_hand_worked_case():
+    # At 12:00 the last three closes of BTC are A's 100, B's 110 and C's 105: moves of +10%
+    # and -4.545...%; the share held comes last.
+    state = hand().view(t("12:00")).state("BTC", bars=3)
+    assert features(state, 0.5, 3) == pytest.approx([10.0, (105 / 110 - 1) * 100, 0.5], abs=1e-12)
+    # Fewer bars than it sees: zeros first. A share past 10 is cut to 10; none held is 0.
+    early = hand().view(t("10:00")).state("BTC", bars=3)
+    assert features(early, None, 3) == [0.0, 0.0, 0.0] and features(early, 12.0, 3)[-1] == 10.0
+    one_move = hand().view(t("11:00")).state("BTC", bars=3)  # A and B: one move, the latest last
+    assert features(one_move, 0.0, 3) == pytest.approx([0.0, 10.0, 0.0], abs=1e-12)
+    assert width(ppo()) == 3 and width(Ppo(algo="ppo", reward=[Reward(fn="pnl_net")], env=Env(bars_shown=1))) == 2
+
+
+def test_an_episode_of_training_replays_an_earlier_round_s_stretch_by_the_replay_share():
+    need_extra()
+    from milli_rl.trainers.policy import market_env
+
+    made = rising()
+    now, old = [stretch(made, 2, 50)], [stretch(made, 60, 100), stretch(made, 110, 150)]
+    never = market_env(ppo().model_copy(update={"replay_share": 0.0}), now, old, seed=0)
+    for _ in range(20):
+        seen, _ = never.reset()
+        assert never.env in never.now and seen.shape == (3,)
+    mixed = market_env(ppo(), now, old, seed=0)  # the default share, 0.3
+    picked = []
+    for _ in range(400):
+        mixed.reset()
+        picked.append(mixed.env in mixed.old)
+    assert 0.25 < sum(picked) / 400 < 0.35
+    assert market_env(ppo(), now, (), seed=0).reset()[0].shape == (3,)  # no earlier round: this one's
+
+
+def test_a_policy_is_shown_in_training_the_share_it_is_shown_in_scoring():
+    need_extra()
+    from milli_rl.trainers.policy import market_env
+
+    # A step of half a bar: an order waits a step for its bar. Like `sequential`, training shows
+    # the share held with it counted, not the none filled yet.
+    half = ppo().model_copy(update={"env": ENV.model_copy(update={"step": "30m"})})
+    env = market_env(half, [stretch(rising(), 2, 20)], seed=0)
+    env.reset()
+    seen, *_ = env.step([1.0])
+    assert env.env.broker.account(env.env._now).positions.get("AAA", 0.0) == 0.0  # not filled yet
+    assert seen[-1] == pytest.approx(1.0, abs=0.01)
+
+
+@pytest.fixture(scope="module")
+def ppo_round(tmp_path_factory):
+    need_extra()
+    from milli_rl.episodes import build
+    from milli_rl.trainers import run_round
+
+    folder = tmp_path_factory.mktemp("ppo")
+    made = rising()
+    slot = ppo()
+    rows = build(made, "AAA", START + 200 * HOUR, START + 230 * HOUR, ENV, positions=(0.0,), rewards=slot.reward).rows
+    done = run_round(
+        slot,
+        folder / "round1",
+        train=[stretch(made, 2, 150)],
+        validation=stretch(made, 152, 190),
+        scoring_rows=rows,
+        scoring=stretch(made, 200, 230),
+        seed=3,
+        accounts=3,
+    )
+    return {"folder": folder, "made": made, "round": done, "rows": rows}
+
+
+def test_ppo_learns_to_hold_a_rising_price(ppo_round):
+    done = ppo_round["round"]
+    candidate, parent = done.candidate["sequential"], done.parent["sequential"]
+    assert candidate.spread["mean"] > 0.8 and candidate.spread["long"] > 0.9
+    assert candidate.mean > parent.mean + 0.05
+    assert done.record["differences"]["sequential"]["low"] > 0
+    training = done.record["training"]
+    assert training["chosen_step"] > 0
+    # The weights written are those the validation stretch chose: they earn there what was seen.
+    looked = {step: score for step, score in training["validation"]}
+    assert training["chosen_score"] == pytest.approx(looked[training["chosen_step"]], abs=1e-12)
+
+
+def test_a_policy_is_written_as_safetensors_and_loads_back_the_same(ppo_round):
+    from milli_rl.trainers import policy
+
+    candidate = ppo_round["folder"] / "round1" / "candidate"
+    assert sorted(p.name for p in candidate.iterdir()) == ["policy.json", "policy.safetensors"]
+    settings = json.loads((candidate / "policy.json").read_text("utf-8"))
+    assert settings == {
+        "algo": "ppo",
+        "bars_shown": 3,
+        "features": 3,
+        "format": "milli-agents policy, version 1",
+        "net_arch": [16, 16],
+        "reward_scale": 100.0,
+    }
+    again = policy.load(ppo(), candidate, seed=11)
+    cases = [(row.state, row.position) for row in ppo_round["rows"]]
+    assert policy.decider(again)(cases) == [d.answer for d in ppo_round["round"].candidate["single"].decisions]
+
+
+def test_a_parent_of_another_algorithm_or_network_is_refused(ppo_round):
+    need_extra()
+    from milli_rl.trainers import TrainingError, policy
+
+    candidate = ppo_round["folder"] / "round1" / "candidate"
+    with pytest.raises(TrainingError, match=r"algo 'ppo' \(the slot's: 'sac'\)"):
+        policy.load(sac(), candidate)
+    with pytest.raises(TrainingError, match=r"net_arch \[16, 16\] \(the slot's: \[8\]\)"):
+        policy.load(ppo(net_arch=[8]), candidate)
+    with pytest.raises(TrainingError, match="holds no policy"):
+        policy.load(ppo(), ppo_round["folder"])
+
+
+def test_sac_trains_from_a_parent_and_records_its_round(tmp_path):
+    need_extra()
+    from milli_rl.trainers import digest_of_folder, run_round
+
+    made = rising()
+    slot = sac()
+    parts = {
+        "train": [stretch(made, 2, 100)],
+        "validation": stretch(made, 102, 130),
+        "scoring_rows": [],
+        "scoring": stretch(made, 140, 170),
+        "seed": 4,
+        "accounts": 2,
+    }
+    from milli_rl.episodes import build
+
+    parts["scoring_rows"] = build(made, "AAA", START + 140 * HOUR, START + 150 * HOUR, ENV, rewards=slot.reward).rows
+    first = run_round(slot, tmp_path / "round1", **parts)
+    # Another seed, so that a network built afresh would differ from the parent's.
+    second = run_round(
+        slot,
+        tmp_path / "round2",
+        parent=tmp_path / "round1" / "candidate",
+        earlier=parts["train"],
+        **{**parts, "seed": 5},
+    )
+    assert second.record["parent"]["digest"] == digest_of_folder(tmp_path / "round1" / "candidate")
+    assert second.record["training"]["earlier_stretches"] == 1 and second.record["training"]["replay_share"] == 0.3
+    # Round 2's parent is round 1's candidate: its scores are round 1's candidate's.
+    assert second.record["scores"]["parent"] == first.record["scores"]["candidate"]
+    health = first.record["training"]["health"]
+    assert health["steps_without_gradient"] is None and set(health["spread"]) == {
+        "mean",
+        "deviation",
+        "long",
+        "flat",
+        "short",
+    }
+
+
+def test_a_round_goes_back_to_the_checkpoint_validation_chose(monkeypatch):
+    need_extra()
+    import dataclasses
+
+    import torch
+
+    from milli_rl.trainers import policy
+
+    real, looks = policy.sequential, []
+
+    def falling(*args, **kwargs):  # each look at the validation stretch scores lower than the last
+        looks.append(None)
+        return dataclasses.replace(real(*args, **kwargs), units=[-float(len(looks))])
+
+    monkeypatch.setattr(policy, "sequential", falling)
+    made = rising()
+    start = policy.load(ppo(), None, seed=4)
+    before = start.weights()
+    done = policy.train(start, ppo(), [stretch(made, 2, 100)], stretch(made, 102, 130), seed=4)
+    # Step 0 did best: the round ends with the weights it started from, though it trained.
+    assert done.record["chosen_step"] == 0 and len(done.record["validation"]) > 2
+    after = done.policy.weights()
+    assert after.keys() == before.keys() and all(torch.equal(after[k], before[k]) for k in before)
+
+
+def test_sac_s_entropy_coefficient_is_written_and_read_back(tmp_path):
+    need_extra()
+    import torch
+
+    from milli_rl.trainers import policy
+
+    made = policy.load(sac(), None, seed=1)
+    with torch.no_grad():
+        made.model.log_ent_coef.fill_(0.7)
+    made.save(tmp_path / "sac")
+    again = policy.load(sac(), tmp_path / "sac", seed=9)
+    assert float(again.model.log_ent_coef.detach()) == pytest.approx(0.7, abs=1e-7)
+    assert again.weights().keys() == made.weights().keys() and policy.ENTROPY in made.weights()
+
+
+def test_a_policy_round_refuses_weights_and_parts_out_of_order(tmp_path):
+    from milli_rl.trainers import TrainingError, run_round
+
+    made = rising()
+    parts = {
+        "train": [stretch(made, 2, 100)],
+        "validation": stretch(made, 102, 130),
+        "scoring_rows": [],
+        "scoring": stretch(made, 140, 170),
+    }
+    with pytest.raises(TrainingError, match="weights choose the episodes a language-model slot trains on"):
+        run_round(ppo(), tmp_path / "a", weights=[1.0], **parts)
+    with pytest.raises(TrainingError, match="the training part reads prices up to"):
+        run_round(ppo(), tmp_path / "b", **{**parts, "validation": stretch(made, 90, 130)})
+    with pytest.raises(TrainingError, match="the validation part reads prices up to .*, after the scoring stretch"):
+        run_round(ppo(), tmp_path / "c", **{**parts, "scoring": stretch(made, 120, 170)})
