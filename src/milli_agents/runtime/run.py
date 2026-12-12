@@ -9,8 +9,9 @@ the end, and its returns to a journal of their own. So a paper run over data tha
 also covers decides and fills as the backtest does; a test checks it.
 
 A source whose data is at hand (a file, made-up data) is pulled whole, so the states at the first
-moment show every bar and item they would with all of the data. A source asked for a stretch
-over the network is pulled from where `pulled_from` says.
+moment show every bar and item they would with all of the data; paper pulls it whole at its first
+moment only, and then from the earliest record a state can still show (`still_shown`). A source
+asked for a stretch over the network is pulled from where `pulled_from` says.
 
 The trader trades each asset as the environment (`milli_rl.env.ReplayEnv`) trades one: it holds
 its answer's share of the whole worth, sized at the last price known and filled at the close of
@@ -155,6 +156,23 @@ def pulled_from(
         name: None if source.at_hand else first - timedelta(seconds=_estimate(source, team))
         for name, source in sources.items()
     }
+
+
+def still_shown(market: Market, team: Team, at: datetime) -> datetime:
+    """The earliest moment a record known at `at` can be shown in a state from `at` on: the oldest
+    of the latest bars of each asset, of the latest items about each asset an item names, and of
+    the latest items about no one asset, as many as an agent is shown. A record older than all of
+    them is older than what any later state shows: about an asset that gets its first price only
+    later, a state shows its items, or those about no one asset, and both are counted."""
+    view = market.view(at)
+    bars = max(member.env.bars_shown for member in team.members)
+    items = max(member.env.items_shown for member in team.members)
+    shown = [at]
+    for asset in market.assets:
+        shown += [bar.at for bar in view.bars(asset, last=bars)]
+    for asset in {item.asset for item in view.items()} | {""}:
+        shown += [item.at for item in view.items(asset, last=items)]
+    return min(shown)
 
 
 class _Run:
@@ -331,9 +349,13 @@ def paper(
             run.skipped += 1
             say(f"{stamp(at)}: skipped, as the clock was at {stamp(clock.now())} already")
             continue
+        narrowed = froms is not None
         if froms is None:  # where a backtest pulls from: the same states
             froms = pulled_from(given, team, first_moment(start, team.env.step), history)
         market = Market.pull(given, froms, at)
+        if not narrowed and None in froms.values():  # a source at hand: whole once, then what can be shown
+            since = still_shown(market, team, at)
+            froms = {name: since if begins is None else begins for name, begins in froms.items()}
         if run.broker is None:
             run.check_calls(market, len(times))  # the assets known at its first moment
         if not run.trade(market, at):

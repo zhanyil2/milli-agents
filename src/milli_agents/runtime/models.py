@@ -402,7 +402,10 @@ class OnnxPolicy:
             raise ModelError(
                 f"{self.named} takes {wants} numbers, and the agent shows it {len(shown)} (bars_shown {self.bars})"
             )
-        numbers = self.session.run(None, {self.input.name: self.numpy.array([shown], dtype=self.numpy.float32)})[0]
+        try:
+            numbers = self.session.run(None, {self.input.name: self.numpy.array([shown], dtype=self.numpy.float32)})[0]
+        except Exception as error:  # onnxruntime's own errors, or memory running out
+            raise ModelError(f"{self.named} could not answer: {type(error).__name__}: {error}") from None
         out = [float(value) for value in self.numpy.asarray(numbers).reshape(-1)]
         given = 1 if ask.answers is None else len(ask.answers)
         if len(out) != given:
@@ -458,6 +461,17 @@ class Weights:
         self._firsts: dict[tuple[str, ...], list[int]] = {}
 
     def answer(self, ask: Ask) -> Any:
+        if ask.answers and ask.answers not in self._firsts:
+            try:
+                self._firsts[ask.answers] = first_tokens(self.tokenizer, ask.answers)
+            except ValueError as error:
+                raise ModelError(f"{self.named}: {error}") from None
+        try:
+            return self._answer(ask)
+        except Exception as error:  # torch's or transformers' own errors, or memory running out
+            raise ModelError(f"{self.named} could not answer: {type(error).__name__}: {error}") from None
+
+    def _answer(self, ask: Ask) -> Any:
         torch = self.torch
         said = messages(ask.agent, ask.state, ask.answers or (), ask.position, ask.others)
         text = self.tokenizer.apply_chat_template(said, tokenize=False, add_generation_prompt=True)
@@ -478,11 +492,6 @@ class Weights:
                     pad_token_id=pad,
                 )
                 return self.tokenizer.decode(out[0, ids.shape[1] :], skip_special_tokens=True).strip()
-            if ask.answers not in self._firsts:
-                try:
-                    self._firsts[ask.answers] = first_tokens(self.tokenizer, ask.answers)
-                except ValueError as error:
-                    raise ModelError(f"{self.named}: {error}") from None
             last = self.model(input_ids=ids, attention_mask=mask).logits[0, -1]
         scores = [float(last[token]) for token in self._firsts[ask.answers]]
         return ask.answers[scores.index(max(scores))]
