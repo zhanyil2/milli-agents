@@ -21,6 +21,7 @@ agents:
 
 data:
   market:
-    adapter: synthetic               # made-up prices of BTC-USD and ETH-USD, January 2026
+    adapter: synthetic               # made-up hourly prices, January 2026
     seed: 7
+    assets: {BTC-USD: 95000}         # one asset: long in two would hold the worth twice over
     notes: {every: 6h, right: 0.7, move_bps: 60, lasts: 4h}   # notes that come before a move, right 7 times in 10

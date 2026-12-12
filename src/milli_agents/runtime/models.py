@@ -19,10 +19,12 @@ probable, which is what the all-answers update trains; a tie gives the first lis
 from __future__ import annotations
 
 import hashlib
+import http.client
 import importlib.util
 import json
 import math
 import os
+import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -172,28 +174,37 @@ def post_json(
             raise Unanswered(f"did not answer within {timeout:g} seconds") from None
         why = getattr(error.reason, "strerror", None) or str(error.reason)
         raise Unanswered(f"could not be reached ({why})") from None
-    except OSError as error:
+    except (http.client.HTTPException, OSError) as error:
         raise Unanswered(f"broke off its answer ({type(error).__name__})") from None
+    except ValueError:  # a header or an address that a request cannot carry; it may hold the key
+        raise Unanswered("cannot be asked: a header or the address holds a character a request cannot carry") from None
     if len(read) > _MOST_ANSWER:
         raise Unanswered("answered with more than 1 MB")
     return read
 
 
 def _key(provider: str) -> str:
-    """The key for `provider`: from its environment variable, or from the system's own store."""
+    """The key for `provider`: from its environment variable, or from the system's own store
+    (keyring, when it is installed). A key with a line end, a space, a control character or a
+    character a request cannot carry is refused without being shown."""
     variable = PROVIDERS[provider]["key"]
-    key = os.environ.get(variable, "").strip()
-    if key:
-        return key
-    try:
-        import keyring
+    key, where = os.environ.get(variable, ""), f"the environment variable {variable}"
+    if not key:
+        where = f"the key stored under milli-agents / {provider}"
+        try:
+            import keyring
 
-        key = (keyring.get_password("milli-agents", provider) or "").strip()
-    except Exception:  # no keyring, or no store on this machine: the variable is the way then
-        key = ""
+            key = keyring.get_password("milli-agents", provider) or ""
+        except Exception:  # no keyring, or no store on this machine: the variable is the way then
+            key = ""
     if not key:
         raise ModelError(
             f"no key for {provider}: set {variable}, or store one with keyring under milli-agents / {provider}"
+        )
+    if not key.isascii() or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in key):
+        raise ModelError(
+            f"{where} holds a line end, a space, a control character or a character a request cannot carry: "
+            "a key has none of these"
         )
     return key
 
@@ -263,10 +274,32 @@ def _digest(paths: list[tuple[str, Path]]) -> str:
     return total.hexdigest()[:16]
 
 
-def _files(top: Path, under: str = "") -> list[tuple[str, Path]]:
+def _files(top: Path, under: str = "", name: str | None = None) -> list[tuple[str, Path]]:
+    """The files of `top`, a file (under `name`, or its own) or a folder, each with the name it is
+    hashed under. Hidden files and folders (.DS_Store, .git, .cache) are left out: they are not
+    the model, and a download or a look in Finder would change its version."""
     if top.is_file():
-        return [(under + top.name, top)]
-    return [(under + path.relative_to(top).as_posix(), path) for path in top.rglob("*") if path.is_file()]
+        return [(under + (name or top.name), top)]
+    found = []
+    for path in top.rglob("*"):
+        inside = path.relative_to(top)
+        if path.is_file() and not any(part.startswith(".") for part in inside.parts):
+            found.append((under + inside.as_posix(), path))
+    return found
+
+
+def _onnx_files(path: Path) -> list[tuple[str, Path]]:
+    """An ONNX file and the files of weights it keeps apart, which it names inside itself: each
+    file beside it, or one folder down, whose name the ONNX file holds. Its own name is left out,
+    so a renamed copy is the same version."""
+    raw = path.read_bytes()
+    files = [("model.onnx", path)]
+    here = path.parent
+    for other in sorted([*here.glob("*"), *here.glob("*/*")]):
+        named = other.relative_to(here).as_posix()
+        if other != path and other.is_file() and not named.startswith(".") and named.encode("utf-8") in raw:
+            files.append((f"data/{named}", other))
+    return files
 
 
 def _extra(name: str) -> ModelError:
@@ -289,7 +322,7 @@ class OnnxPolicy:
         except Exception as error:
             raise ModelError(f"{named} cannot be read as ONNX: {type(error).__name__}") from None
         self.input = self.session.get_inputs()[0]
-        self.version = f"onnx:sha256:{_digest(_files(path))}"
+        self.version = f"onnx:sha256:{_digest(_onnx_files(path))}"
 
     def answer(self, ask: Ask) -> Any:
         shown = vector(ask.state, ask.position, self.bars)
@@ -331,10 +364,12 @@ class Weights:
                 raise _extra("run-llm") from None
             written = json.loads(adapter.read_text(encoding="utf-8")).get("base_model_name_or_path") or ""
             base = Path(written).expanduser()
-            if not base.is_absolute() and (folder / base).is_dir():
-                base = folder / base
-            if not base.is_dir():
-                raise ModelError(f"{named} is an adapter on {written!r}, which is not a folder here: download it first")
+            base = base if base.is_absolute() else folder / base  # beside the adapter, not where it is run from
+            if not written or not base.is_dir():
+                raise ModelError(
+                    f"{named} is an adapter on {written!r}, which is not a folder (a relative one is read from "
+                    "the adapter's folder): download the base and write its folder there"
+                )
             files += _files(base, "base/")
         tokens_from = folder if (folder / "tokenizer_config.json").is_file() else base
         try:
@@ -386,8 +421,12 @@ class OwnCode:
     """The user's own policy: `load(artifact)` from the slot's code, whose `act(observation)` answers."""
 
     def __init__(self, code: Path, artifact: Path, named: str, agent: str):
-        spec = importlib.util.spec_from_file_location(f"milli_agents_own_{agent}", code)
+        called = f"milli_agents_own_{agent}"
+        spec = importlib.util.spec_from_file_location(called, code)
+        if spec is None or spec.loader is None:
+            raise ModelError(f"{code.name} cannot be loaded as Python code: name a .py file")
         module = importlib.util.module_from_spec(spec)
+        sys.modules[called] = module  # as an import does: dataclasses and pickle look the module up
         try:
             spec.loader.exec_module(module)
             policy = module.load(str(artifact))

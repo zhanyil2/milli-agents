@@ -1311,18 +1311,31 @@ def _team(config: Config) -> list[Problem]:
                 f"{', '.join(circle)} listen to each other in a circle: one of them must decide first",
             )
         )
-    if traders:
-        step = env_of(config, traders[0]).step
+    if config.agents:
+        first = traders[0] if traders else next(iter(config.agents))
+        step = env_of(config, first).step
+        whose = "the trader's step" if traders else f"the step of {first}, the first agent"
         for name, agent in config.agents.items():
             slot = slots.get(name)
-            if name == traders[0] or (agent.env is None and slot is None):
-                continue  # an agent that says no step decides at the trader's
+            if name == first or (agent.env is None and slot is None):
+                continue  # an agent that says no step decides at the team's
             own = env_of(config, name).step
             if seconds(own) != seconds(step):
                 where = f"agents.{name}.env.step" if slot is None else f"optimize.slots.{name}.env.step"
-                problems.append(
-                    Problem(where, f"the team decides together, every {step} (the trader's step): not {own}")
+                problems.append(Problem(where, f"the team decides together, every {step} ({whose}): not {own}"))
+    horizons: dict[int, tuple[str, str]] = {}  # a journal keeps returns by the horizon's name
+    for name in config.agents:
+        horizon = env_of(config, name).horizon
+        before, written = horizons.setdefault(seconds(horizon), (name, horizon))
+        if written != horizon:
+            where = f"agents.{name}.env.horizon" if name not in slots else f"optimize.slots.{name}.env.horizon"
+            problems.append(
+                Problem(
+                    where,
+                    f"{horizon} is the horizon of {before}, {written}, written another way: write it {written}, "
+                    "the name their returns are kept under",
                 )
+            )
     return problems
 
 

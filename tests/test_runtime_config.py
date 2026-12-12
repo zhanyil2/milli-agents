@@ -198,3 +198,23 @@ def test_every_problem_of_the_agents_is_reported_together(tmp_path):
         ),
     )
     assert {"agents.sentiment.listens_to", "agents.trader.means", "agents.news.model"} <= set(problems)
+
+
+def test_one_horizon_is_written_one_way_across_the_team(tmp_path):
+    problems = refused(
+        tmp_path, team(sentiment={**SENTIMENT, "env": {"horizon": "4h"}}, trader={**TRADER, "env": {"horizon": "240m"}})
+    )
+    assert problems == {
+        "agents.trader.env.horizon": "240m is the horizon of sentiment, 4h, written another way: write it 4h, "
+        "the name their returns are kept under"
+    }
+
+
+def test_a_team_with_no_trader_decides_at_its_first_agent_s_step(tmp_path):
+    problems = refused(
+        tmp_path,
+        team(sentiment=SENTIMENT, news={"model": "rule:flat", "answers": ["quiet", "alert"], "env": {"step": "4h"}}),
+    )
+    assert problems == {
+        "agents.news.env.step": "the team decides together, every 1h (the step of sentiment, the first agent): not 4h"
+    }
