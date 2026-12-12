@@ -170,7 +170,7 @@ def still_shown(market: Market, team: Team, at: datetime) -> datetime:
     shown = [at]
     for asset in market.assets:
         shown += [bar.at for bar in view.bars(asset, last=bars)]
-    for asset in {item.asset for item in view.items()} | {""}:
+    for asset in {item.asset for item in view.items()}:  # "" among them: the items about no one asset
         shown += [item.at for item in view.items(asset, last=items)]
     return min(shown)
 

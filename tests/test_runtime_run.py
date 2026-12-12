@@ -890,3 +890,14 @@ def test_paper_pulls_data_at_hand_whole_once_then_from_what_a_state_can_still_sh
     assert made[0] == made[1]
     eth = [d for d in journal.decisions() if d.asset == "ETH" and d.agent == "sentiment"][0]
     assert eth.seen["items"] == ["e1", "e0", "n2", "n3"]  # its news of a month before, as in a backtest
+
+
+def test_paper_after_its_first_moment_keeps_every_bar_a_state_shows(tmp_path):
+    hours = {"adapter": "synthetic", "seed": 3, "bars": 240, "assets": {"BTC-USD": 95000.0}}  # no notes
+    config = loads(tmp_path, {"trader": trader(env={"horizon": "1h", "bars_shown": 24})}, data=hours)
+    start = BEGINS + timedelta(days=4)
+    papered, tested = Journal(), Journal()
+    paper(config, tmp_path, papered, start, start + timedelta(hours=6), clock=ReplayClock(start))
+    backtest(config, tmp_path, tested, start, start + timedelta(hours=6))
+    assert [d.seen["bars"] for d in papered.decisions()] == [24] * 6
+    assert _decided(papered) == _decided(tested)
