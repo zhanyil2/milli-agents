@@ -422,11 +422,11 @@ def test_an_asset_whose_data_starts_later_is_traded_the_same_on_paper_and_in_a_b
     assert first.value["quantity"] == pytest.approx(1000 / 110)  # ETH, known only later, takes nothing from BTC
 
 
-def test_an_asset_whose_data_has_stopped_is_no_longer_decided_on(tmp_path):
+def test_an_asset_whose_data_has_stopped_is_decided_on_at_its_last_price_as_in_the_environment(tmp_path):
     config = loads(tmp_path, {"trader": trader()})
     stops = {"10:00": 50.0, "11:00": 55.0}  # its last bar became known at 11:00
     journal = Journal()
-    backtest(
+    ran = backtest(
         config,
         tmp_path,
         journal,
@@ -435,7 +435,23 @@ def test_an_asset_whose_data_has_stopped_is_no_longer_decided_on(tmp_path):
         sources={"hand": Hand(bars("BTC") + bars("ETH", closes=stops))},
     )
     eth = [d.at for d in journal.decisions() if d.asset == "ETH"]
-    assert eth == [t("10:00"), t("11:00"), t("12:00")]  # one bar late is waited for; two are not
+    assert eth == [t("10:00"), t("11:00"), t("12:00"), t("13:00")]  # a moment comes every step
+    assert ran.orders > ran.filled  # what is ordered after its last bar never fills
+
+
+def test_a_market_closed_at_night_is_decided_on_every_step_as_in_the_environment(tmp_path):
+    from milli_agents.sources import Bar
+
+    weekdays = [
+        Bar("BTC", day + timedelta(hours=16), 100.0 + n, start=day + timedelta(hours=9))
+        for n, day in enumerate(BEGINS + timedelta(days=d) for d in range(21))
+        if day.weekday() < 5
+    ]
+    config = loads(tmp_path, {"trader": trader(env={"step": "1d", "horizon": "1d", "bars_shown": 3})})
+    journal = Journal()
+    start = BEGINS + timedelta(days=7)
+    backtest(config, tmp_path, journal, start, start + timedelta(days=7), sources={"hand": Hand(weekdays)})
+    assert len(journal.decisions()) == 7  # Saturday, Sunday and Monday too
 
 
 def test_a_run_stops_once_the_account_is_worth_nothing(tmp_path):
@@ -453,6 +469,89 @@ def test_a_run_stops_once_the_account_is_worth_nothing(tmp_path):
         "at 2026-03-02T12:00:00Z: nothing more is traded"
     )
     assert [d.at for d in journal.decisions()] == [t("10:00"), t("11:00")] and ran.moments == 2
+    assert not ran.failed
+
+
+def test_a_stopped_run_is_worth_what_it_was_worth_then_on_paper_and_in_a_backtest(tmp_path):
+    env = {"fees_bps": 0, "slippage_bps": 0, "cash": 1000, "horizon": "1h"}
+    config = loads(tmp_path, {"trader": {**trader(env=env), "model": "rule:flat"}})
+    short = type("Short", (), {"version": "t", "answer": lambda self, ask: "short"})()
+    closes = {"10:00": 100.0, "11:00": 90.0, "12:00": 400.0, "13:00": 300.0, "14:00": 200.0, "15:00": 200.0}
+    sources = {"hand": Hand(bars(closes=closes))}
+    worth = []
+    for run in ("backtest", "paper"):
+        team = Team(config, tmp_path)
+        team.members[0].model = short
+        if run == "backtest":
+            ran = backtest(config, tmp_path, Journal(), t("10:00"), t("15:00"), team=team, sources=sources)
+        else:
+            ran = paper(
+                config,
+                tmp_path,
+                Journal(),
+                t("10:00"),
+                t("15:00"),
+                clock=ReplayClock(t("10:00")),
+                team=team,
+                sources=sources,
+            )
+        worth.append(ran.worth)
+    # 10 short at 90, then 1.11 more at 400: 1000 + 900 + 444.44 - 11.11 * 400, as ReplayEnv makes it
+    assert worth == [pytest.approx(-2100.0), pytest.approx(-2100.0)]
+
+
+class _Fails:
+    """Answers as rule:momentum would, and cannot answer from its `fails`-th ask on."""
+
+    def __init__(self, fails):
+        self.fails, self.asked, self.version = fails, 0, "fails"
+
+    def answer(self, ask):
+        self.asked += 1
+        if self.asked >= self.fails:
+            raise ModelError("anthropic did not answer trader: answered 529 Overloaded")
+        return Rule("momentum").answer(ask)
+
+
+def test_a_model_that_cannot_answer_stops_the_run_with_what_it_did_until_then(tmp_path):
+    config = loads(tmp_path, {"trader": trader(env={"horizon": "1h"})})
+    for run in ("backtest", "paper"):
+        team = Team(config, tmp_path, load=lambda *a, **k: _Fails(3))
+        journal = Journal()
+        if run == "backtest":
+            ran = backtest(config, tmp_path, journal, t("10:00"), t("14:00"), team=team, sources=hand())
+        else:
+            clock = ReplayClock(t("10:00"))
+            ran = paper(config, tmp_path, journal, t("10:00"), t("14:00"), clock=clock, team=team, sources=hand())
+        assert ran.failed and ran.stopped == (
+            "at 2026-03-02T12:00:00Z, anthropic did not answer trader: answered 529 Overloaded"
+        )
+        assert [d.at for d in journal.decisions()] == [t("10:00"), t("11:00")]
+        assert ran.decisions == 2 and ran.moments == 3
+        assert all(o.at <= t("12:00") for o in journal.outcomes(kind="fill"))  # none known only after it stopped
+
+
+def test_paper_stops_once_an_outside_llm_has_been_asked_its_most_calls(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-0123456789abcdef")
+    posted = []
+
+    def post(url, headers, body):
+        posted.append(body)
+        return json.dumps({"content": [{"type": "text", "text": "quiet"}]}).encode()
+
+    news = {"model": "anthropic:claude-haiku-5-5", "answers": ["quiet", "alert"], "most_calls": 4}
+    config = loads(tmp_path, {"news": news, "trader": trader(env={"horizon": "1h"})})
+    team = Team(config, tmp_path, post=post)
+    sources = {"hand": Hand(bars("BTC") + bars("ETH", closes={"12:00": 50.0, "13:00": 55.0, "14:00": 60.0}))}
+    ran = paper(
+        config, tmp_path, Journal(), t("10:00"), t("14:00"), clock=ReplayClock(t("10:00")), team=team, sources=sources
+    )  # four moments of BTC alone pass the check at the first; ETH comes at 12:00
+    assert ran.failed and ran.stopped.endswith(
+        "news has been asked 4 times, its most_calls: raise it to ask more in one run"
+    )
+    assert len(posted) == 4
 
 
 def test_with_a_source_delay_a_backtest_keeps_only_the_fills_known_by_its_end_as_paper_does(tmp_path):
@@ -508,12 +607,8 @@ def test_paper_skips_a_moment_its_clock_is_already_a_step_past(tmp_path):
 
 
 def test_states_show_every_bar_the_agents_ask_for_whatever_the_bar(tmp_path):
-    from milli_agents.runtime.run import history_of
-
     daily = {"adapter": "synthetic", "seed": 3, "bar": "1d", "bars": 60, "assets": {"BTC-USD": 95000.0}}
     config = loads(tmp_path, {"trader": trader(env={"step": "1d", "horizon": "2d"})}, data=daily)
-    team = Team(config, tmp_path)
-    assert history_of(config, team) == 26 * 86_400
     asks: list[Ask] = []
     team = Team(config, tmp_path, load=lambda *a, **k: _Recorder(asks))
     backtest(config, tmp_path, Journal(), BEGINS + timedelta(days=30), BEGINS + timedelta(days=32), team=team)
@@ -537,3 +632,135 @@ def test_a_team_with_no_trader_decides_at_its_first_agent_s_step(tmp_path):
     config = loads(tmp_path, {"news": news, "sentiment": {**SENTIMENT, "env": {"step": "4h", "horizon": "4h"}}})
     ran = backtest(config, tmp_path, Journal(), BEGINS + timedelta(hours=24), BEGINS + timedelta(hours=48))
     assert (ran.step, ran.moments, ran.decisions, ran.orders) == ("4h", 6, 12, 0)
+
+
+# ------------------------------------------------------------------ how far back data is pulled
+
+
+def _first_state(tmp_path, config, sources, start, end=None):
+    """The state of the first ask, and the state the whole data shows then."""
+    asks: list[Ask] = []
+    team = Team(config, tmp_path, load=lambda *a, **k: _Recorder(asks))
+    backtest(config, tmp_path, Journal(), start, end or start + timedelta(days=1), team=team, sources=sources)
+    env = team.members[0].env
+    whole = Market.pull(sources).view(first_moment(start, env.step))
+    return asks[0].state, whole.state(asks[0].state["asset"], bars=env.bars_shown, items=env.items_shown)
+
+
+class Counted(Hand):
+    """A hand source that counts the stretches it is asked for, and refuses those before `earliest`."""
+
+    def __init__(self, given_bars, given_items=(), earliest=None):
+        super().__init__(given_bars, given_items)
+        self.asked, self.earliest = [], earliest
+
+    def bars(self, start=None, end=None):
+        from milli_agents.sources import DataError
+
+        self.asked.append(start)
+        if self.earliest is not None and start is not None and start < self.earliest:
+            raise DataError("hand", "gives no stretch so long")
+        return super().bars(start, end)
+
+    def items(self, start=None, end=None):
+        return super().items(start, end)
+
+
+def test_the_first_states_show_every_item_the_whole_data_shows_however_old(tmp_path):
+    notes = {"every": "6h", "right": 0.7, "move_bps": 60, "lasts": "4h"}
+    config = loads(tmp_path, {"sentiment": SENTIMENT, "trader": TRADER}, data={**MADE_UP, "notes": notes})
+    from milli_agents.sources import open_sources
+
+    sources = open_sources(config, tmp_path)
+    shown, whole = _first_state(tmp_path, config, sources, BEGINS + timedelta(days=7))
+    assert len(whole["items"]) == 10 and shown == whole
+
+
+def test_the_first_states_show_every_bar_of_a_market_closed_at_weekends(tmp_path):
+    from milli_agents.sources import Bar
+
+    weekdays = [
+        Bar("BTC", day + timedelta(hours=16), 100.0 + n, start=day + timedelta(hours=9))
+        for n, day in enumerate(BEGINS + timedelta(days=d) for d in range(90))
+        if day.weekday() < 5
+    ]
+    config = loads(tmp_path, {"trader": trader(env={"step": "1d", "horizon": "1d", "bars_shown": 24})})
+    shown, whole = _first_state(tmp_path, config, {"hand": Hand(weekdays)}, BEGINS + timedelta(days=60))
+    assert len(whole["bars"]) == 24 and shown == whole
+
+
+def test_each_source_is_pulled_as_far_back_as_it_needs_and_one_that_refuses_gives_what_it_can(tmp_path):
+    from milli_agents.sources import Bar
+
+    start = BEGINS + timedelta(days=40)
+    daily = [Bar("ETH", BEGINS + timedelta(days=d), 50.0 + d, start=BEGINS + timedelta(days=d - 1)) for d in range(60)]
+    minutes = [
+        Bar("BTC", start - timedelta(minutes=m), 100.0, start=start - timedelta(minutes=m + 1))
+        for m in range(-2000, 600)
+    ]
+    kraken = Counted(minutes, earliest=start - timedelta(minutes=30))  # it gives the last half hour only
+    kraken.settings = type("Settings", (), {"bar": "1m"})()
+    config = loads(tmp_path, {"trader": trader(env={"step": "1d", "horizon": "1d", "bars_shown": 24})})
+    asks: list[Ask] = []
+    team = Team(config, tmp_path, load=lambda *a, **k: _Recorder(asks))
+    sources = {"daily": Hand(daily), "kraken": kraken}
+    backtest(config, tmp_path, Journal(), start, start + timedelta(days=1), team=team, sources=sources)
+    shown = {ask.state["asset"]: len(ask.state["bars"]) for ask in asks}
+    assert shown == {"ETH": 24, "BTC": 24}  # 26 minutes of minutes hold 24 of them
+    assert kraken.asked[-1] == start - timedelta(minutes=26)  # refused 52, so pulled from its estimate
+
+
+def test_a_source_is_widened_only_while_the_states_lack_what_it_gives(tmp_path):
+    from milli_agents.sources import NewsItem
+
+    start = BEGINS + timedelta(days=7)
+    prices = Counted(Market.pull(_made_up(tmp_path)).view(start + timedelta(days=2)).bars("BTC-USD"))
+    two = [NewsItem(f"n{n}", start - timedelta(hours=n), "wire", "BTC-USD", title="BTC up") for n in (1, 2)]
+    news, eth = Counted([], two), Counted([], [NewsItem("e", start - timedelta(hours=1), "wire", "ETH", title="ETH")])
+    config = loads(tmp_path, {"trader": trader(env={"items_shown": 10})})
+    sources = {"prices": prices, "news": news, "eth": eth}
+    backtest(config, tmp_path, Journal(), start, start + timedelta(hours=3), sources=sources)
+    assert len(prices.asked) == 2  # its estimate holds the bars; it gives no items: then the run
+    assert len(eth.asked) == 2  # its items are about an asset the market has no prices of
+    assert len(news.asked) == 14  # 2 items of 10: its estimate, doubled a dozen times, then the run
+
+
+def test_a_source_that_states_no_bar_is_pulled_back_until_it_gives_its_bars(tmp_path):
+    from milli_agents.sources import Bar
+
+    weekly = [
+        Bar("BTC", BEGINS + timedelta(weeks=w), 100.0 + w, start=BEGINS + timedelta(weeks=w - 1)) for w in range(20)
+    ]
+    config = loads(tmp_path, {"trader": trader(env={"step": "7d", "horizon": "7d", "bars_shown": 3})})
+    asks: list[Ask] = []
+    team = Team(config, tmp_path, load=lambda *a, **k: _Recorder(asks))
+    start = BEGINS + timedelta(weeks=10)
+    backtest(config, tmp_path, Journal(), start, start + timedelta(weeks=1), team=team, sources={"h": Hand(weekly)})
+    assert len(asks[0].state["bars"]) == 3  # a day before the first moment holds none of them
+
+
+def test_history_pulls_every_source_from_that_long_before(tmp_path):
+    from milli_agents.runtime.run import pulled_from
+
+    team = Team(loads(tmp_path, {"trader": trader()}), tmp_path)
+    froms = pulled_from({"a": Hand([]), "b": Hand([])}, team, t("10:00"), "2h")
+    assert froms == {"a": t("08:00"), "b": t("08:00")}
+
+
+def _made_up(tmp_path):
+    from milli_agents.sources import open_sources
+
+    return open_sources(loads(tmp_path, {"trader": trader()}), tmp_path)
+
+
+def test_the_run_says_how_many_times_the_worth_the_trader_can_hold(tmp_path):
+    config = loads(tmp_path, {"trader": trader()})
+    ran = backtest(
+        config, tmp_path, Journal(), t("10:00"), t("12:00"), sources={"hand": Hand(bars("BTC") + bars("ETH"))}
+    )
+    assert (ran.assets, ran.most_held) == (2, 1.0)
+    halves = loads(tmp_path, {"trader": {**trader(), "model": "x", "means": {"long": 0.25, "short": -0.5}}})
+    team = Team(halves, tmp_path, load=lambda *a, **k: Rule("flat"))
+    assert team.most_held == 0.5
+    team.members[0].answers = None  # a policy gives the share itself, up to all of the worth
+    assert team._most_held() == 1.0

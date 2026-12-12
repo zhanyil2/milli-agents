@@ -93,13 +93,15 @@ class Market:
 
     @classmethod
     def pull(cls, sources: Mapping[str, Source], start: Any = None, end: Any = None) -> Market:
-        """The market that `sources` give from `start` to `end`, both included. An asset's
-        bars come from one source, so that two sources' prices are never mixed."""
+        """The market that `sources` give from `start` to `end`, both included; `start` may also
+        be a moment for each source, by its name. An asset's bars come from one source, so that
+        two sources' prices are never mixed."""
         bars: list[Bar] = []
         items: list[NewsItem] = []
         giver: dict[str, str] = {}
         for name, source in sources.items():
-            got = source.bars(start, end)
+            begins = start.get(name) if isinstance(start, Mapping) else start
+            got = source.bars(begins, end)
             for asset in sorted({bar.asset for bar in got}):
                 if giver.setdefault(asset, name) != name:
                     raise MarketError(
@@ -107,7 +109,7 @@ class Market:
                         "a market takes an asset's prices from one source"
                     )
             bars += got
-            items += source.items(start, end)
+            items += source.items(begins, end)
         return cls(bars, items)
 
     @property

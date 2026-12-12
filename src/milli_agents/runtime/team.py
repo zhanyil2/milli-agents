@@ -1,8 +1,9 @@
 """A team of agents that decides together at each moment.
 
-At a moment, for each asset whose price is known and fresh (its latest bar is less than two
-bars old), the agents decide one after another: each after the agents it listens to, and is
-shown their answers. Each is shown the state known then
+At a moment, for each asset whose price is known, the agents decide one after another: each
+after the agents it listens to, and is shown their answers. As in the environment, a moment
+comes every step whatever the bars: on a market that is closed, or whose data has stopped, the
+latest price known is the price. Each is shown the state known then
 (its env's `bars_shown` and `items_shown`) and nothing later. The trader is also shown the share
 of the worth it holds, and its answer sets the position: an answer's meaning is the share to
 hold (`keep`, or an answer with no meaning, holds what is held), and a policy gives the share.
@@ -113,6 +114,20 @@ class Team:
         # The team's step, costs and cash: the trader's, or with no trader the first agent's, as
         # the configuration's check takes them.
         self.env = self.trader.env if self.trader is not None else env_of(config, next(iter(config.agents)))
+        self.most_held = self._most_held()
+
+    def _most_held(self) -> float:
+        """The largest share of the worth the trader can hold in one asset: what its answers mean
+        at most, or 1 for a policy, which gives the share itself."""
+        if self.trader is None:
+            return 0.0
+        if self.trader.answers is None:
+            return 1.0
+        meant = (meaning_of(answer, self.trader.means) for answer in self.trader.answers)
+        return max(
+            (abs(float(value)) for value in meant if isinstance(value, numbers.Real) and not isinstance(value, bool)),
+            default=0.0,
+        )
 
     @property
     def names(self) -> list[str]:
@@ -127,8 +142,6 @@ class Team:
             priced = view.price(asset)
             if priced is None:
                 continue  # nothing is known of it yet
-            if priced.start is not None and at - priced.at >= 2 * (priced.at - priced.start):
-                continue  # its data has stopped: no bar has come for two bars' time
             said: dict[str, tuple[Any, Any]] = {}
             for member in self.members:
                 if member.assets is not None and asset not in member.assets:

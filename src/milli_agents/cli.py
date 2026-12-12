@@ -233,7 +233,10 @@ def _journal(args: argparse.Namespace) -> int:
     return 0
 
 
-HISTORY = "how much data before the start is pulled; left out: what the agents' bars_shown take"
+HISTORY = (
+    "how much data before the start is pulled from every source; left out: from each, as far back as "
+    "the first states need for all their bars and items"
+)
 
 
 def _duration(text: str) -> str:
@@ -255,6 +258,11 @@ def _ran(args: argparse.Namespace, ran, how: str) -> None:
         print(f"  skipped: {ran.skipped} moments the clock was already past")
     if ran.stopped:
         print(f"  stopped: {ran.stopped}")
+    if ran.most_held * ran.assets > 1:
+        print(
+            f"  leverage: the trader can hold up to {ran.most_held * ran.assets:g} times the worth, "
+            f"{ran.most_held:g} of it in each of {ran.assets} assets"
+        )
     print(f"  journal: {args.journal if args.journal is not None else 'none kept (--journal FILE keeps one)'}")
     print(f"  digest: {ran.digest}")
 
@@ -277,7 +285,7 @@ def _backtest(args: argparse.Namespace) -> int:
     with Journal(args.journal) as journal:
         ran = backtest(config, folder, journal, start, end, team=team, history=args.history)
     _ran(args, ran, "Backtest from")
-    return 0
+    return 1 if ran.failed else 0
 
 
 def _paper(args: argparse.Namespace) -> int:
@@ -300,7 +308,7 @@ def _paper(args: argparse.Namespace) -> int:
             print(f"Stopped. {journal.counts()['decisions']} decisions are in the journal.", file=sys.stderr)
             return 130
     _ran(args, ran, how)
-    return 0
+    return 1 if ran.failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
