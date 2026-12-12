@@ -108,11 +108,65 @@ def test_grpo_and_policy_slots_have_their_own_parameters(tmp_path):
         "reward": [{"fn": "outcome_match", "horizon": "4h"}],
         "params": {"num_generations": 4},
     }
-    data["optimize"]["slots"]["sizing"] = {"algo": "ppo", "reward": [{"fn": "risk_adjusted"}]}
+    data["optimize"]["slots"]["sizing"] = {"algo": "ppo", "reward": [{"fn": "pnl_net"}, {"fn": "turnover_penalty"}]}
     cfg = load_config(save(tmp_path, data))
     grpo, ppo = cfg.optimize.slots["analyst"], cfg.optimize.slots["sizing"]
     assert (grpo.params.num_generations, grpo.params.prompts_per_step, grpo.params.max_completion_length) == (4, 8, 64)
     assert (ppo.params.learning_rate, ppo.params.total_timesteps, ppo.params.net_arch) == (3e-4, 100_000, [64, 64])
+
+
+def test_a_policy_slot_is_rewarded_only_by_what_can_be_given_step_by_step(tmp_path):
+    data = base()
+    data["agents"]["sizing"] = {}
+    data["optimize"]["slots"]["sizing"] = {"algo": "sac", "reward": [{"fn": "pnl_net"}, {"fn": "risk_adjusted"}]}
+    problems = refused(tmp_path, data)
+    assert "a policy slot is rewarded step by step" in problems["optimize.slots.sizing.reward.1.fn"], problems
+
+
+def test_every_wrong_setting_of_a_reward_is_reported_together(tmp_path):
+    data = put(base(), "optimize.slots.trader.reward", [{"fn": "pnl_net", "horizon": "4h", "band_bps": 5, "move": 0.1}])
+    problems = refused(tmp_path, data)
+    assert {f"optimize.slots.trader.reward.0.{name}" for name in ("horizon", "band_bps", "move")} <= set(problems)
+
+
+def test_a_news_reward_s_missing_sources_are_reported_beside_its_other_problems(tmp_path):
+    data = put(base(), "optimize.slots.trader.reward", [{"fn": "event_recall", "weight": 0}])
+    problems = refused(tmp_path, data)
+    assert {"optimize.slots.trader.reward.0.weight", "optimize.slots.trader.reward.0.move"} <= set(problems)
+    wrong = put(base(), "optimize.slots.trader.reward", [{"fn": "event_recall", "sources": []}])
+    assert "optimize.slots.trader.reward.0.move" not in refused(tmp_path, wrong)  # the sources were given
+
+
+def test_a_slot_naming_no_agent_still_has_its_rewards_checked(tmp_path):
+    data = base()
+    data["optimize"]["slots"] = {
+        "tradr": {"answers": ["moon", "dust"], "reward": [{"fn": "outcome_match", "horizon": "2d"}]}
+    }
+    problems = refused(tmp_path, data)
+    assert {"optimize.slots.tradr", "optimize.slots.tradr.reward.0.horizon", "optimize.slots.tradr.means"} <= set(
+        problems
+    )
+
+
+def test_buy_hold_sell_with_hold_as_keep(tmp_path):
+    data = put(base(), "optimize.slots.trader.answers", ["BUY", "HOLD", "SELL", "trim"])
+    data = put(data, "optimize.slots.trader.means", {"buy": 1, "sell": 0, "trim": "keep"})
+    assert load_config(save(tmp_path, data)).optimize.slots["trader"].means == {"buy": 1.0, "sell": 0.0, "trim": "keep"}
+
+
+def test_a_reward_may_look_as_far_ahead_as_its_slot(tmp_path):
+    data = put(base(), "optimize.slots.trader.reward", [{"fn": "outcome_match", "horizon": "1d"}])
+    assert load_config(save(tmp_path, data)).optimize.slots["trader"].reward[0].horizon == "1d"
+
+
+def test_an_answer_with_its_own_meaning_is_taken(tmp_path):
+    data = put(base(), "optimize.slots.trader.answers", ["Buy_more", "hold", "trim"])
+    data = put(data, "optimize.slots.trader.means", {"buy_more": 1, "trim": -0.5})
+    assert load_config(save(tmp_path, data)).optimize.slots["trader"].means == {"buy_more": 1.0, "trim": -0.5}
+    # An answer with no meaning is fine when only invalid answers are rewarded.
+    data = put(base(), "optimize.slots.trader.answers", ["moon", "dust"])
+    data = put(data, "optimize.slots.trader.reward", [{"fn": "invalid_answer"}])
+    assert load_config(save(tmp_path, data)).optimize.slots["trader"].answers == ["moon", "dust"]
 
 
 def test_a_free_target_needs_no_budget(tmp_path):
@@ -192,6 +246,70 @@ WRONG = [
         "optimize.slots.trader.reward.0.horizon",
         "",
     ),
+    (
+        "optimize.slots.trader.reward",
+        [{"fn": "pnl_net", "horizon": "4h"}],
+        "optimize.slots.trader.reward.0.horizon",
+        "is for outcome_match and the news rewards",
+    ),
+    (
+        "optimize.slots.trader.reward",
+        [{"fn": "pnl_net", "band_bps": 5}],
+        "optimize.slots.trader.reward.0.band_bps",
+        "only",
+    ),
+    (
+        "optimize.slots.trader.reward",
+        [{"fn": "outcome_match", "band_bps": -1}],
+        "optimize.slots.trader.reward.0.band_bps",
+        "",
+    ),
+    (
+        "optimize.slots.trader.reward",
+        [{"fn": "outcome_match", "sources": ["wire"]}],
+        "optimize.slots.trader.reward.0.sources",
+        "is for event_recall, false_alarm and lateness only",
+    ),
+    (
+        "optimize.slots.trader.reward",
+        [{"fn": "turnover_penalty", "move": 0.1}],
+        "optimize.slots.trader.reward.0.move",
+        "is for event_recall",
+    ),
+    (
+        "optimize.slots.trader.reward",
+        [{"fn": "event_recall"}],
+        "optimize.slots.trader.reward.0.move",
+        "or sources: say what confirms an event, sources, a move, or both",
+    ),
+    ("optimize.slots.trader.reward", [{"fn": "lateness", "move": 0}], "optimize.slots.trader.reward.0.move", ""),
+    (
+        "optimize.slots.trader.reward",
+        [{"fn": "false_alarm", "sources": []}],
+        "optimize.slots.trader.reward.0.sources",
+        "",
+    ),
+    (
+        "optimize.slots.trader.reward",
+        [{"fn": "outcome_match", "horizon": "48h"}],
+        "optimize.slots.trader.reward.0.horizon",
+        "longer than the slot's env horizon, 24h",
+    ),
+    (
+        "optimize.slots.trader.answers",
+        ["long", "flat", "moon"],
+        "optimize.slots.trader.means",
+        "says nothing of 'moon'",
+    ),
+    ("optimize.slots.trader.means", {"long": 2}, "optimize.slots.trader.means.long", "from -1 to 1, or keep: not a"),
+    ("optimize.slots.trader.means", {"long": True}, "optimize.slots.trader.means.long", "not true or false"),
+    ("optimize.slots.trader.means", {"long": 10**400}, "optimize.slots.trader.means.long", "or keep"),
+    ("optimize.slots.trader.means", {"long": float("nan")}, "optimize.slots.trader.means.long", "or keep"),
+    ("optimize.slots.trader.means", {"moon": 1}, "optimize.slots.trader.means.moon", "not one of the slot's answers"),
+    ("optimize.slots.trader.means", {"long": 1, "LONG ": 0.5}, "optimize.slots.trader.means.LONG ", "given twice"),
+    ("optimize.slots.trader.means", {"long": "maybe"}, "optimize.slots.trader.means.long", "not the text 'maybe'"),
+    ("optimize.slots.trader.answers", ["moon", "dust", "long"], "optimize.slots.trader.means", "'moon', 'dust':"),
+    ("optimize.slots.trader.answers", ["buy", "sell"], "optimize.slots.trader.means", "nothing of 'buy', 'sell'"),
     (
         "optimize.slots.trader.params",
         {"lora_rank": 8},
@@ -448,17 +566,18 @@ def test_words_that_yaml_once_read_as_true_and_false_are_text(tmp_path):
     cfg = text_loads(
         tmp_path,
         "purpose: 2026-02-30\nagents:\n  on: {model: m}\n  no: {model: m}\noptimize:\n  target: local\n"
-        "  slots:\n    on: {answers: [yes, no, off], reward: [{fn: pnl_net}]}\n",
+        "  slots:\n    on: {answers: [yes, no, off], means: {off: 0}, reward: [{fn: pnl_net}]}\n",
     )
     assert cfg.purpose == "2026-02-30"  # and what looks like a date is text
     assert sorted(cfg.agents) == ["no", "on"]
-    assert cfg.optimize.slots["on"].answers == ["yes", "no", "off"]
+    assert cfg.optimize.slots["on"].answers == ["yes", "no", "off"] and cfg.optimize.slots["on"].means == {"off": 0}
 
 
 def test_a_leading_zero_is_not_octal(tmp_path):
     cfg = text_loads(
         tmp_path,
-        LEARNS.replace("15", "08").replace("120", "0120") + "      answers: [a, b]\n      reward: [{fn: pnl_net}]\n",
+        LEARNS.replace("15", "08").replace("120", "0120")
+        + "      answers: [long, short]\n      reward: [{fn: pnl_net}]\n",
     )
     assert (cfg.optimize.budget.per_round_usd, cfg.optimize.budget.total_usd) == (8.0, 120.0)
 
@@ -584,11 +703,13 @@ def test_text_that_looks_like_something_else_survives_being_written_out(tmp_path
     answers = ["yes", "no", "1e6", "0120", "true", "null", "~", "1:00", "2026-02-30", "", " x", "long"]
     answers.remove("")  # an empty answer is refused; the rest are legal and awkward
     data = put(put(base(), "optimize.slots.trader.answers", answers), "purpose", "007")
+    data = put(data, "optimize.slots.trader.means", {a.strip(): 0.5 for a in answers if a not in ("yes", "no", "long")})
     file = tmp_path / "c.yaml"
     file.write_text(dump_yaml(data, ascii_only=False), encoding="utf-8")
     first = load_config(file)
     assert first.purpose == "007"
     assert first.optimize.slots["trader"].answers == [a.strip() for a in answers]
+    assert sorted(first.optimize.slots["trader"].means) == sorted(a.strip() for a in answers[2:-1])
     file.write_text(dump_yaml(first.to_dict(), ascii_only=True), encoding="utf-8")
     assert load_config(file) == first
 
