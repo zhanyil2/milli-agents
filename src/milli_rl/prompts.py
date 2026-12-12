@@ -1,80 +1,105 @@
-"""The prompt a language-model slot is asked with: built from a state and the position held.
+"""What a language model is shown for one decision, and how its answer is read back.
 
-A trainer, the scoring of a round and (later) the runtime must ask a slot in the same words,
-or an adapter learns one prompt and is asked another. So the prompt is a function of what was
-known at the moment (a market state, `Market.view(t).state(...)`) and of the share of the
-worth held, and of nothing else: an episode gives both, and so does an observation of the
-environment. A slot may be given its own function with the same arguments; this one is the
-default.
+A slot learns on these messages and runs on them, so at run time a model is asked exactly
+what it was trained on. They are built from a state (`View.state`: what was known at the
+moment) and from nothing else of the market, and written the same way on every system:
+times as the journal writes them, numbers as Python's shortest form that reads back the same.
 
-A prompt is a list of chat messages, `{"role": ..., "content": ...}`. A model whose tokenizer
-has a chat template is asked through it; one without is asked with the messages' text.
+A slot with a fixed set of answers is read by the first token of each answer (`first_tokens`):
+the all-answers update raises the probability of those tokens, and the runtime picks the
+answer whose first token is the most probable. Text that a model writes is read by `parse`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from milli_agents.config import KEEP
-from milli_agents.journal import utc
-
-Prompt = list[dict[str, str]]
-PromptOf = Callable[[Mapping[str, Any], float, Sequence[str] | None], Prompt]
+_FIELDS = ("open", "high", "low", "close", "volume")
 
 
-def position_text(position: float | None) -> str:
-    """The share of the worth held, written with two decimals: `1.00`, `0.00`, `-0.50`. An
-    account worth nothing has no share: `none`."""
-    if position is None:
-        return "none"
-    text = f"{position:.2f}"
-    return "0.00" if text == "-0.00" else text
+def _number(value: Any) -> str:
+    return repr(float(value))
 
 
-def age_text(at: str, now: str) -> str:
-    """How long before `now` something became known, in its largest whole unit: `0m`, `3h`, `2d`."""
-    gone = int((utc(now) - utc(at)).total_seconds())
-    if gone == 0:
-        return "0m"
-    for unit, length in (("d", 86400), ("h", 3600), ("m", 60)):
-        if gone % length == 0:
-            return f"{gone // length}{unit}"
-    return f"{gone}s"
+def _one_line(text: str) -> str:
+    return " ".join(str(text).split())
 
 
-def default_prompt(state: Mapping[str, Any], position: float | None, answers: Sequence[str] | None = None) -> Prompt:
-    """The system line says what to answer: one of `answers`, or, for a slot that writes text
-    (GRPO), a decision. The user line is the state: the asset, the day of the week and the time
-    of day (UTC), the share held, the bars shown (how long ago each became known, and its
-    close) and the news items shown (how long ago each became known, its source, title and text).
+def _choices(answers: Sequence[str]) -> str:
+    listed = [str(answer) for answer in answers]
+    return listed[0] if len(listed) == 1 else f"{', '.join(listed[:-1])} or {listed[-1]}"
 
-    No date is written. A model that can read the date can tell one stretch of history from
-    another by it, and fit each its own way (an earlier round's episodes, replayed beside a
-    market that has changed since, are the case seen); a date later than any it trained on is
-    then a guess."""
-    if answers:
-        listed = ", ".join(answers[:-1]) + f" or {answers[-1]}" if len(answers) > 1 else answers[0]
-        system = f"You are a trading agent. Reply with exactly one word: {listed}."
+
+def messages(
+    agent: str,
+    state: Mapping[str, Any],
+    answers: Sequence[str],
+    position: float | None = None,
+    others: Mapping[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """The chat messages of one decision: what `agent` is asked, given the `state` known at the
+    moment, the share of the account's worth it held before (`position`, for a trading slot) and
+    what the agents it listens to answered at the same moment (`others`)."""
+    one_word = all(len(str(answer).split()) == 1 for answer in answers)
+    system = (
+        f"You are the {agent} agent of a trading team. "
+        f"Answer with {'one word' if one_word else 'one of these'}: {_choices(answers)}."
+    )
+    lines = [f"asset: {state['asset']}", f"now: {state['at']}"]
+    if position is not None:
+        lines.append(f"position: {_number(position)} of the account's worth")
+    if state["bars"]:
+        lines.append("bars, oldest first, each at the time it became known:")
+        for bar in state["bars"]:
+            shown = " ".join(f"{name} {_number(bar[name])}" for name in _FIELDS if name in bar)
+            lines.append(f"{bar['at']} {shown}")
     else:
-        system = "You are a trading agent. Reply with your decision."
-    now = state["at"]
-    lines = [
-        f"asset: {state.get('asset', '')}",
-        f"time: {utc(now).strftime('%A %H:%M')}",
-        f"position: {position_text(position)}",
-        "bars:",
-    ]
-    lines += [f"{age_text(bar['at'], now)} ago close {bar['close']!r}" for bar in state.get("bars", ())]
-    lines.append("news:")
-    for item in state.get("items", ()):
-        said = " - ".join(part for part in (item.get("title", ""), item.get("text", "")) if part)
-        lines.append(f"{age_text(item['at'], now)} ago {item['source']}: {said}")
+        lines.append("no bars are known yet")
+    if state["items"]:
+        lines.append("news, oldest first:")
+        for item in state["items"]:
+            about = f" {item['asset']}" if item.get("asset") else ""
+            title, text = _one_line(item.get("title", "")), _one_line(item.get("text", ""))
+            if title and text:
+                said = f"{title}{'' if title[-1] in '.!?:' else '.'} {text}"
+            else:
+                said = title or text
+            lines.append(f"{item['at']} {item['source']}{about}: {said}")
+    if others:
+        lines.append("the other agents said:")
+        lines += [f"{name}: {_one_line(others[name])}" for name in sorted(others)]
+    lines.append("answer:")
     return [{"role": "system", "content": system}, {"role": "user", "content": "\n".join(lines)}]
 
 
-def held(meaning: float | str | None, position: float) -> float | None:
-    """The share an answer's meaning holds: `keep` holds `position`. None for no meaning."""
-    if meaning is None:
-        return None
-    return position if meaning == KEEP else float(meaning)
+def parse(text: Any, answers: Sequence[str]) -> str | None:
+    """The answer that `text` begins with, as it is listed, or None: case and the spaces between
+    words do not count, quotes and stars before it are skipped, and the answer must end where a
+    word ends. Of several that fit ("up" and "up strongly"), the longest."""
+    said = " ".join(str(text).split()).casefold().lstrip("\"'*`_ ")
+    best: str | None = None
+    for answer in answers:
+        wanted = " ".join(str(answer).split()).casefold()
+        if not wanted or not said.startswith(wanted):
+            continue
+        if len(said) > len(wanted) and said[len(wanted)].isalnum():
+            continue  # "longer" is not "long"
+        if best is None or len(wanted) > len(" ".join(best.split())):
+            best = answer
+    return best
+
+
+def first_tokens(tokenizer: Any, answers: Sequence[str]) -> list[int]:
+    """The first token of each answer as a model writes it at the start of its reply. Two answers
+    that begin with the same token cannot be told apart this way, and are refused."""
+    tokens: list[int] = []
+    for answer in answers:
+        ids = tokenizer.encode(str(answer), add_special_tokens=False)
+        if not ids:
+            raise ValueError(f"{answer!r} gives no token")
+        if ids[0] in tokens:
+            other = answers[tokens.index(ids[0])]
+            raise ValueError(f"{other!r} and {answer!r} begin with the same token, so they cannot be told apart")
+        tokens.append(ids[0])
+    return tokens
