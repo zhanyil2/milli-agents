@@ -96,9 +96,17 @@ class Market:
         """The market that `sources` give from `start` to `end`, both included; `start` may also
         be a moment for each source, by its name. An asset's bars come from one source, so that
         two sources' prices are never mixed."""
+        return cls.pulled(sources, start, end)[0]
+
+    @classmethod
+    def pulled(
+        cls, sources: Mapping[str, Source], start: Any = None, end: Any = None
+    ) -> tuple[Market, dict[str, tuple[list[Bar], list[NewsItem]]]]:
+        """As `pull`, and the bars and items each source gave, by its name."""
         bars: list[Bar] = []
         items: list[NewsItem] = []
         giver: dict[str, str] = {}
+        gave: dict[str, tuple[list[Bar], list[NewsItem]]] = {}
         for name, source in sources.items():
             begins = start.get(name) if isinstance(start, Mapping) else start
             got = source.bars(begins, end)
@@ -108,9 +116,11 @@ class Market:
                         f"{giver[asset]} and {name} both give bars of {asset}: "
                         "a market takes an asset's prices from one source"
                     )
+            told = source.items(begins, end)
+            gave[name] = (got, told)
             bars += got
-            items += source.items(begins, end)
-        return cls(bars, items)
+            items += told
+        return cls(bars, items), gave
 
     @property
     def assets(self) -> tuple[str, ...]:

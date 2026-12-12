@@ -10,7 +10,7 @@ also covers decides and fills as the backtest does; a test checks it.
 
 A source whose data is at hand (a file, made-up data) is pulled whole, so the states at the first
 moment show every bar and item they would with all of the data; paper pulls it whole at its first
-moment only, and then from the earliest record a state can still show (`still_shown`). A source
+moment only, and then each from the earliest record of it a state can still show (`still_shown`). A source
 asked for a stretch over the network is pulled from where `pulled_from` says.
 
 The trader trades each asset as the environment (`milli_rl.env.ReplayEnv`) trades one: it holds
@@ -158,21 +158,25 @@ def pulled_from(
     }
 
 
-def still_shown(market: Market, team: Team, at: datetime) -> datetime:
-    """The earliest moment a record known at `at` can be shown in a state from `at` on: the oldest
-    of the latest bars of each asset, of the latest items about each asset an item names, and of
-    the latest items about no one asset, as many as an agent is shown. A record older than all of
-    them is older than what any later state shows: about an asset that gets its first price only
+def still_shown(market: Market, team: Team, at: datetime, gave: Mapping[str, tuple[list, list]]) -> dict[str, datetime]:
+    """For each source, by what it `gave`, the earliest moment a record of it known at `at` can be
+    shown in a state from `at` on: the oldest of its records among the latest bars of each asset,
+    the latest items about each asset an item names, and the latest items about no one asset, as
+    many as an agent is shown (`at` when none of its records is among them). A record older than
+    those is older than what any later state shows: about an asset that gets its first price only
     later, a state shows its items, or those about no one asset, and both are counted."""
     view = market.view(at)
     bars = max(member.env.bars_shown for member in team.members)
     items = max(member.env.items_shown for member in team.members)
-    shown = [at]
+    shown: set[int] = set()
     for asset in market.assets:
-        shown += [bar.at for bar in view.bars(asset, last=bars)]
+        shown |= {id(bar) for bar in view.bars(asset, last=bars)}
     for asset in {item.asset for item in view.items()}:  # "" among them: the items about no one asset
-        shown += [item.at for item in view.items(asset, last=items)]
-    return min(shown)
+        shown |= {id(item) for item in view.items(asset, last=items)}
+    return {
+        name: min((record.at for record in (*its_bars, *its_items) if id(record) in shown), default=at)
+        for name, (its_bars, its_items) in gave.items()
+    }
 
 
 class _Run:
@@ -352,10 +356,10 @@ def paper(
         narrowed = froms is not None
         if froms is None:  # where a backtest pulls from: the same states
             froms = pulled_from(given, team, first_moment(start, team.env.step), history)
-        market = Market.pull(given, froms, at)
+        market, gave = Market.pulled(given, froms, at)
         if not narrowed and None in froms.values():  # a source at hand: whole once, then what can be shown
-            since = still_shown(market, team, at)
-            froms = {name: since if begins is None else begins for name, begins in froms.items()}
+            since = still_shown(market, team, at, gave)
+            froms = {name: since[name] if begins is None else begins for name, begins in froms.items()}
         if run.broker is None:
             run.check_calls(market, len(times))  # the assets known at its first moment
         if not run.trade(market, at):
