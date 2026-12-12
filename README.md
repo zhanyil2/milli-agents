@@ -18,35 +18,48 @@
 ## How it fits together
 
 ```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 260
+---
 flowchart TB
-    subgraph KNOW["Know only what was known"]
+    subgraph KNOW["① Know only what was known"]
         direction LR
-        D["Data sources<br/>files · APIs · exchanges"] --> M["Replayed market<br/>each record from when<br/>it became known"]
+        D("📡 Data sources<br/>files · APIs · exchanges") --> M("⏪ Replayed market<br/>each record from when<br/>it became known")
     end
-    subgraph ACT["Act and record"]
+    subgraph ACT["② Act and record"]
         direction LR
-        A["Agents decide<br/>backtest · paper"] --> J["Journal<br/>decisions and what<br/>became known after"]
+        A("🤖 Agents decide<br/>backtest · paper") --> J("📒 Journal<br/>decisions and what<br/>became known after")
     end
-    subgraph JUDGE["Judge"]
+    subgraph JUDGE["③ Judge"]
         direction LR
-        R["Rewards<br/>nine, chosen by config"] --> P["Pattern report<br/>where the policy loses"]
+        R("🎯 Rewards<br/>nine, chosen by config") --> P("🔍 Pattern report<br/>where the policy loses")
     end
-    subgraph LEARN["Learn in rounds"]
+    subgraph LEARN["④ Learn in rounds ↻"]
         direction LR
-        T["Trainer<br/>losing slices<br/>sampled more"] --> G["Gate<br/>compare · paper ·<br/>release"]
+        T("🧠 Trainer<br/>losing slices sampled more") --> G("🚦 Gate<br/>compare · paper · release")
     end
-    KNOW --> ACT --> JUDGE --> LEARN
-    classDef built fill:#257de0,stroke:#1b64be,color:#ffffff
-    classDef planned fill:#6e7781,stroke:#57606a,color:#ffffff,stroke-dasharray:5 4
-    class D,M,J,R,P built
-    class A,T,G planned
-    style KNOW fill:#8b949e14,stroke:#8b949e
-    style ACT fill:#8b949e14,stroke:#8b949e
-    style JUDGE fill:#8b949e14,stroke:#8b949e
-    style LEARN fill:#8b949e14,stroke:#8b949e
+    KNOW ==> ACT ==> JUDGE ==> LEARN
+    %% One colour per stage. Solid = built; a class ending in p (dashed) = planned.
+    classDef s1 fill:#0969da,stroke:#0969da,color:#ffffff,rx:10,ry:10
+    classDef s2 fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
+    classDef s2p fill:#5a5fd61a,stroke:#5a5fd6,stroke-width:2px,stroke-dasharray:6 4,rx:10,ry:10
+    classDef s3 fill:#7d4fd9,stroke:#7d4fd9,color:#ffffff,rx:10,ry:10
+    classDef s4p fill:#a03fc81a,stroke:#a03fc8,stroke-width:2px,stroke-dasharray:6 4,rx:10,ry:10
+    class D,M s1
+    class J s2
+    class A s2p
+    class R,P s3
+    class T,G s4p
+    style KNOW fill:#0969da10,stroke:#0969da80,rx:16,ry:16
+    style ACT fill:#5a5fd610,stroke:#5a5fd680,rx:16,ry:16
+    style JUDGE fill:#7d4fd910,stroke:#7d4fd980,rx:16,ry:16
+    style LEARN fill:#a03fc810,stroke:#a03fc880,rx:16,ry:16
+    linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
-One round, top to bottom. Here **blue** is built and **grey, dashed** is planned (agents in RL-5, the trainers in RL-6, the gate in RL-7). Once rounds are built, each will start from the best model so far and practise most where the last one lost.
+One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned (agents in RL-5, the trainers in RL-6, the gate in RL-7). Once rounds are built, each will start from the best model so far and practise most where the last one lost.
 
 | Step | What it adds | |
 |---|---|---|
@@ -89,12 +102,26 @@ milli-agents.yaml is not valid (2 problems):
 ```
 
 ```mermaid
-flowchart LR
-    F["milli-agents.yaml"] --> W["1 · How it is written<br/>broken YAML, a name<br/>given twice"] --> S["2 · Each setting<br/>on its own"] --> X["3 · Rules across<br/>settings"] --> V["Valid"]
-    classDef step fill:#257de01f,stroke:#257de0
-    classDef done fill:#2ea44f,stroke:#22863a,color:#ffffff
-    class F,W,S,X step
+---
+config:
+  flowchart:
+    wrappingWidth: 260
+---
+flowchart TB
+    F(["📄 milli-agents.yaml"]) --> CHECK
+    subgraph CHECK["milli-agents check"]
+        direction LR
+        W("① How it is written<br/>broken YAML, a name<br/>given twice") --> S("② Each setting<br/>on its own") --> X("③ Rules across<br/>settings")
+    end
+    CHECK --> V(["✓ Valid"])
+    classDef step fill:#0969da14,stroke:#0969da,stroke-width:1.5px,rx:10,ry:10
+    classDef file fill:#8b949e14,stroke:#8b949e,stroke-width:1.5px
+    classDef done fill:#1a7f37,stroke:#1a7f37,color:#ffffff
+    class W,S,X step
+    class F file
     class V done
+    style CHECK fill:#0969da0a,stroke:#0969da80,rx:16,ry:16
+    linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
 The check works in three steps and reports everything a step finds: how the file is written (a name given twice, broken YAML), then each setting on its own, then the rules that hold across settings. So a file with a misspelt setting and a missing budget is refused twice, once for each.
@@ -341,10 +368,18 @@ A **decision** has a time, an agent, an answer, and optionally the asset it is a
 An **outcome** is something that became known later about a decision. There are four kinds, each added by its own joiner:
 
 ```mermaid
-flowchart TB
-    D["A decision<br/>time · agent · answer"] --> R["return<br/>from prices"] & F["fill<br/>from a broker"] & L["label<br/>from labels"] & E["event<br/>from items or moves"]
-    classDef box fill:#257de01f,stroke:#257de0
-    class D,R,F,L,E box
+---
+config:
+  flowchart:
+    wrappingWidth: 260
+---
+flowchart LR
+    D("🗳️ A decision<br/>time · agent · answer") --> R("📈 return · from prices") & F("🧾 fill · from a broker") & L("🏷️ label · from labels") & E("📰 event · from items or moves")
+    classDef dec fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
+    classDef box fill:#5a5fd614,stroke:#5a5fd6,stroke-width:1.5px,rx:10,ry:10
+    class D dec
+    class R,F,L,E box
+    linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
 | Kind | What it is | Joined from |
