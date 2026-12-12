@@ -298,10 +298,32 @@ The settings are a slot's `env`: `fees_bps` (5), `slippage_bps` (2), `horizon` (
 A team is the agents of a configuration. At each moment (a whole number of the team's steps since 1970, UTC), for each asset whose price is known, the agents decide one after another: each after the agents it `listens_to`, and shown their answers. Each is shown the state known then and nothing later. One agent may be the `trader`: it is also shown the share of the worth it holds, orders still waiting counted (as training shows it), and its answer sets the position. Every decision goes into the journal with the model's version, the share held before it (`position`, waiting orders not counted, as the environment and the rewards read it) and what the agent was shown (with the share it was shown, exact, when an order was still waiting: a language model reads it to two places and an ONNX policy clipped to -10 to 10), and its fills and returns are joined to it.
 
 ```mermaid
-flowchart LR
-    V["State at the moment<br/>bars · items"] --> S["sentiment<br/>rule:headline"] --> T["trader<br/>rule:follow"] --> B["Paper broker<br/>fills at the next bar"] --> J["Journal<br/>decisions · fills · returns"]
-    classDef step fill:#257de01f,stroke:#257de0
-    class V,S,T,B,J step
+---
+config:
+  flowchart:
+    wrappingWidth: 260
+---
+flowchart TB
+    V(["⏪ State at the moment · bars · items"]) --> TEAM
+    subgraph TEAM["The team decides, one agent after another"]
+        direction LR
+        S("🗞️ sentiment<br/>rule:headline") --> T("🤖 trader<br/>rule:follow")
+    end
+    TEAM --> AFTER
+    subgraph AFTER["Its orders, and the record"]
+        direction LR
+        B("🏦 Paper broker<br/>fills at the next bar") --> J("📒 Journal<br/>decisions · fills · returns")
+    end
+    %% The colours of the first diagram: knowing (blue), then acting and recording (indigo).
+    classDef know fill:#0969da,stroke:#0969da,color:#ffffff
+    classDef act fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
+    classDef box fill:#5a5fd614,stroke:#5a5fd6,stroke-width:1.5px,rx:10,ry:10
+    class V know
+    class S,T act
+    class B,J box
+    style TEAM fill:#5a5fd610,stroke:#5a5fd680,rx:16,ry:16
+    style AFTER fill:#5a5fd610,stroke:#5a5fd680,rx:16,ry:16
+    linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
 `milli-agents init team --sample two-agents` writes that team: a sentiment agent that reads the latest made-up note about the asset, and a trader that holds what it says. Both are rules, so it runs with nothing to download:
