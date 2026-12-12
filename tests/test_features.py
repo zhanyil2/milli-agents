@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from hand_market import market, t
 
-from milli_rl.features import size, vector
+from milli_rl.features import VERSION, size, vector
 
 pytestmark = pytest.mark.portability
 
@@ -28,3 +28,11 @@ def test_only_the_latest_bars_count_and_one_bar_shows_the_position_alone():
     assert vector(state, 0.25, 1) == [0.25]
     with pytest.raises(ValueError, match="at least one bar"):
         size(0)
+
+
+def test_a_position_past_ten_either_way_is_shown_as_ten_and_the_definition_has_a_version():
+    state = market().view(t("09:00")).state("BTC")
+    assert vector(state, 1e9, 1) == [10.0]
+    assert vector(state, -250.0, 1) == [-10.0]
+    assert vector(state, 9.5, 1) == [9.5]
+    assert VERSION == 1
