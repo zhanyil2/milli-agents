@@ -5,7 +5,8 @@ after the agents it listens to, and is shown their answers. As in the environmen
 comes every step whatever the bars: on a market that is closed, or whose data has stopped, the
 latest price known is the price. Each is shown the state known then
 (its env's `bars_shown` and `items_shown`) and nothing later. The trader is also shown the share
-of the worth it holds, and its answer sets the position: an answer's meaning is the share to
+of the worth it holds, orders still waiting counted (as training shows it), and its answer sets
+the position: an answer's meaning is the share to
 hold (`keep`, or an answer with no meaning, holds what is held), and a policy gives the share.
 """
 
@@ -67,6 +68,11 @@ def runnable(config: Config) -> list[str]:
             gives_a_share = agent.role == "trader" and (kind == "onnx" or algo == "custom")
             if not gives_a_share:
                 problems.append(f"agents.{name}.answers: is required to run: say what this agent may answer")
+        if slot is not None and agent.listens_to:
+            problems.append(
+                f"agents.{name}.listens_to: a slot trains {name} on episodes that show no other agents' answers "
+                "yet (step RL-16), so its model would be asked what it never saw: leave listens_to out"
+            )
     return problems
 
 
@@ -149,8 +155,11 @@ class Team:
                     continue
                 state = view.state(asset, bars=member.env.bars_shown, items=member.env.items_shown)
                 position = None
-                if member.role == "trader":
+                if member.role == "trader":  # orders still waiting counted, as training shows the share
                     held = account.positions.get(asset, 0.0)
+                    for waiting in account.pending:
+                        if waiting.asset == asset:
+                            held = held + waiting.quantity
                     position = held * priced.close / account.equity if account.equity > 0 else 0.0
                 heard = [name for name in member.listens_to if name in said]
                 ask = Ask(
@@ -175,11 +184,13 @@ class Team:
 
     @staticmethod
     def _meant(member: Member, answer: Any) -> Any:
-        """What `answer` means. A policy's must be a share from -1 to 1, and text must be text."""
+        """What `answer` means. A policy's must be a share from -1 to 1, and text must be text. A slot
+        trained by grpo writes its decision: the whole of it is read as one word, as its rewards read
+        it, so "long, then flat" means nothing."""
         if member.answers is not None or member.writes:
             if not isinstance(answer, str):
                 raise ModelError(f"{member.name} answered {answer!r}, which is not text")
-            return meaning_of(answer, member.means) if member.answers is not None else None
+            return meaning_of(answer, member.means)
         if isinstance(answer, bool) or not isinstance(answer, numbers.Real) or not -1 <= float(answer) <= 1:
             raise ModelError(
                 f"{member.name} gave {answer!r}: a policy gives the share of the worth to hold, from -1 to 1"

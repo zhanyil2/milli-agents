@@ -148,6 +148,56 @@ def test_a_slot_s_kind_of_answer_fits_its_agent_s_role(tmp_path):
     ]
 
 
+def _slotted_config(tmp_path, agents, slots):
+    config = {"purpose": "Testing a team of agents", "agents": agents, "data": {"market": MADE_UP}}
+    config["optimize"] = {
+        "target": "local",
+        "slots": {name: {"algo": algo, "reward": [{"fn": "pnl_net"}]} for name, algo in slots.items()},
+    }
+    file = tmp_path / "c.yaml"
+    file.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    return load_config(file)
+
+
+def test_an_agent_a_slot_trains_cannot_listen_yet(tmp_path):
+    agents = {"news": {"model": "models/writer"}, "sentiment": SENTIMENT}
+    agents["news"]["listens_to"] = ["sentiment"]
+    with pytest.raises(RunError) as caught:
+        Team(_slotted_config(tmp_path, agents, {"news": "grpo"}), tmp_path, load=lambda *a, **k: Rule("flat"))
+    assert caught.value.problems == [
+        "agents.news.listens_to: a slot trains news on episodes that show no other agents' answers yet "
+        "(step RL-16), so its model would be asked what it never saw: leave listens_to out"
+    ]
+
+
+def test_a_slot_trained_by_grpo_means_its_whole_answer_as_one_word_as_its_rewards_read_it(tmp_path):
+    agents = {"news": {"model": "models/writer"}, "trader": {**TRADER, "listens_to": ["news"]}}
+    config = _slotted_config(tmp_path, agents, {"news": "grpo"})
+    for written, meant in [("  Long ", 1.0), ("long, then flat", None), ("Short", -1.0)]:
+        writer = type("Writer", (), {"version": "w", "answer": lambda self, ask, written=written: written})()
+        team = Team(
+            config, tmp_path, load=lambda *a, writer=writer, **k: writer if a[0] == "models/writer" else Rule("follow")
+        )
+        (said, _, said_meant), (traded, _, _) = team.decide(
+            market().view(t("12:00")), ("BTC",), PaperBroker(market()).account(t("12:00"))
+        )
+        assert (said.answer, said_meant) == (written, meant)
+        assert traded.answer == {1.0: "long", -1.0: "short", None: "flat"}[meant]
+
+
+def test_the_trader_is_shown_its_share_with_orders_still_waiting_counted(tmp_path):
+    config = loads(
+        tmp_path, {"trader": {**trader(env={"step": "30m", "horizon": "1h", "fees_bps": 0, "slippage_bps": 0})}}
+    )
+    team = Team(config, tmp_path)
+    team.members[0].model = type("Long", (), {"version": "t", "answer": lambda self, ask: "long"})()
+    journal = Journal()
+    backtest(config, tmp_path, journal, t("10:00"), t("11:00"), team=team, sources=hand())
+    at_10, at_10_30 = journal.decisions()
+    assert at_10.position == 0.0
+    assert at_10_30.position == pytest.approx(1.0)  # bought at 10:00, filling only with the bar of 11:00
+
+
 def test_a_policy_must_give_a_share_and_a_chooser_text(tmp_path):
     class Gives:
         def __init__(self, value):

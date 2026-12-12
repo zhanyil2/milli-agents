@@ -44,7 +44,7 @@ def messages(
     agent writes text (a slot trained by grpo)."""
     one_word = all(len(str(answer).split()) == 1 for answer in answers)
     if not answers:
-        asked = "Answer in a few sentences."
+        asked = "Answer with your decision."
     else:
         asked = f"Answer with {'one word' if one_word else 'one of these'}: {_choices(answers)}."
     system = f"You are the {agent} agent of a trading team. {asked}"
