@@ -10,9 +10,7 @@ recorded: in the spike it reached 60% to 100% once the model had turned determin
 
 An answer means what its whole text means (`rewards.meaning_of`): `long`, `flat`, `short` and
 the other common words, in any case and with spaces around. Anything else means nothing, so
-only `invalid_answer` judges it. This is stricter than `milli_rl.prompts.parse`, which reads the
-answer a text begins with ("long, then flat" is long there): a runtime that reads text by
-`parse` trades some answers that training and scoring count as meaning nothing.
+only `invalid_answer` judges it. The agent runtime reads such a slot's text the same way.
 
 The states of the round are drawn as the all-answers update draws them (a share from earlier
 rounds, the rest by weight), one prompt a state, `prompts_per_step` a step.

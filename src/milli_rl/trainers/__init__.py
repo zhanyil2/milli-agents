@@ -47,6 +47,7 @@ from ..scoring import Scores, Stretch, paired, sequential, single, trades
 ROUND_FORMAT = "milli-agents round, version 1"
 LLM_ALGOS = ("all_answers", "grpo")
 POLICY_ALGOS = ("ppo", "sac")
+ROLES = ("analyst", "trader")  # an agent's role in the agent runtime: the trader places the orders
 EXTRAS = {
     "rl-llm": ("torch", "transformers", "peft", "safetensors", "accelerate", "datasets", "trl"),
     "rl-policy": ("torch", "stable_baselines3", "gymnasium", "safetensors"),
@@ -189,6 +190,7 @@ def run_round(
     seed: int = 0,
     accounts: int = 20,
     agent: str = "trader",
+    role: str = "trader",
     prompt_of: Any = None,
     device: str | None = None,
 ) -> Round:
@@ -202,10 +204,23 @@ def run_round(
     None for a new policy, and `train` and `earlier` are stretches and `validation` a stretch.
     Both are scored on `scoring_rows` (single states) and, for a slot that trades, by a
     sequential replay of `scoring` cut into `accounts` paper accounts. A language-model slot is
-    asked as the agent runtime asks `agent`'s slot (`llm.asking`), unless `prompt_of` is given."""
+    asked as the agent runtime asks the slot of `agent`, whose role is `role` (`llm.asking`):
+    only a trader is shown the account's position. `prompt_of` asks otherwise. A round refuses
+    a role the runtime would not run the slot in: a policy gives the trader's share, and a slot
+    trained by grpo writes text, which only an analyst does."""
     out = Path(out)
     if out.exists() and any(out.iterdir()):
         raise TrainingError(f"{out} is not empty: a round writes into a folder of its own")
+    if role not in ROLES:
+        raise TrainingError(f"role {role!r}: an agent's role is analyst or trader")
+    if slot.algo in POLICY_ALGOS and role != "trader":
+        raise TrainingError(
+            f"a slot trained by {slot.algo} gives a share of the worth to hold: its agent is the trader"
+        )
+    if slot.algo == "grpo" and role == "trader":
+        raise TrainingError(
+            "a slot trained by grpo writes text, and a trader answers with a position: its agent is an analyst"
+        )
     if weights is not None and slot.algo in POLICY_ALGOS:
         raise TrainingError(
             "weights choose the episodes a language-model slot trains on: a policy slot trains on stretches"
@@ -216,7 +231,7 @@ def run_round(
     if slot.algo in LLM_ALGOS:
         from . import llm
 
-        prompt_of = prompt_of or llm.asking(agent)
+        prompt_of = prompt_of or llm.asking(agent, role)
         model = llm.load(base, parent, slot.params, device=device, seed=seed)
         decide = llm.decider(model, slot, prompt_of)
         trainer = importlib.import_module(f".{slot.algo}", __name__)
@@ -251,6 +266,7 @@ def run_round(
         "candidate": {"path": "candidate", "digest": digest_of_folder(candidate)},
         "seed": seed,
         "agent": agent,
+        "role": role,
         "prompt": None if prompt_of is None else getattr(prompt_of, "__qualname__", repr(prompt_of)),
         "training": trained.record,
         "scores": {"parent": _as_data(before), "candidate": _as_data(after)},

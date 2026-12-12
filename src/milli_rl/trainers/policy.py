@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..features import VERSION as FEATURES
 from ..features import size as size_of
 from ..features import vector
 from ..scoring import Stretch, kept_share, sequential, step_rewards
@@ -87,6 +88,7 @@ class Policy:
             "algo": self.algo,
             "net_arch": list(self.slot.params.net_arch),
             "features": self.size,
+            "features_version": FEATURES,
             "bars_shown": self.slot.env.bars_shown,
             "reward_scale": REWARD_SCALE,
         }
@@ -199,7 +201,13 @@ def load(slot: Any, parent: Path | None, device: str | None = None, seed: int = 
         raise TrainingError(f"{parent} holds no policy (no policy.json): name an earlier round's candidate") from None
     except (OSError, ValueError) as error:
         raise TrainingError(f"the policy settings in {parent} cannot be read: {error}") from None
-    wanted = {"format": FORMAT, "algo": slot.algo, "net_arch": list(slot.params.net_arch), "features": size}
+    wanted = {
+        "format": FORMAT,
+        "algo": slot.algo,
+        "net_arch": list(slot.params.net_arch),
+        "features": size,
+        "features_version": FEATURES,  # what the numbers mean, as `milli_rl.features` defines them
+    }
     differs = [f"{k} {settings.get(k)!r} (the slot's: {v!r})" for k, v in wanted.items() if settings.get(k) != v]
     if differs:
         raise TrainingError(f"the parent policy in {parent} does not fit the slot: {', '.join(differs)}")

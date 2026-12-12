@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import prompts
-from . import TrainingError, need, pick_device
+from . import ROLES, TrainingError, need, pick_device
 
 Prompt = list[dict[str, str]]
 PromptOf = Callable[[Mapping[str, Any], float | None, Sequence[str] | None], Prompt]
@@ -32,30 +32,23 @@ PromptOf = Callable[[Mapping[str, Any], float | None, Sequence[str] | None], Pro
 TARGETS = "all-linear"  # every linear layer of the base but its output layer gets an adapter
 
 
-def asking(agent: str) -> PromptOf:
-    """How a slot of `agent` is asked about a state, the share held and its answers: the agent
-    runtime's own messages (`milli_rl.prompts.messages`, RL-5's), which `Llm.render` turns into
-    the text the model reads. `messages` asks for one of a slot's answers; for a slot that writes
-    text (no answers) the system line asks for a decision instead, until `messages` takes such a
-    slot. The share held is given to two decimals, as it was drawn for training (-1, 0 or 1), so
-    that a share after costs in a sequential replay (0.9967...) reads as the same 1.0."""
+def asking(agent: str, role: str = "trader") -> PromptOf:
+    """How a slot of `agent`, of that `role`, is asked about a state, the share held and its
+    answers: the agent runtime's own messages (`milli_rl.prompts.messages`, RL-5's), which
+    `Llm.render` turns into the text the model reads. A slot without answers writes its decision.
+    The runtime shows the account's position to the trader only, so an analyst's slot learns
+    without it, whatever position its episode held (its rewards still read that one)."""
+    if role not in ROLES:
+        raise ValueError(f"role {role!r}: an agent's role is analyst or trader")
 
     def prompt_of(state: Mapping[str, Any], position: float | None, answers: Sequence[str] | None) -> Prompt:
-        position = None if position is None else round(float(position), 2) + 0.0  # + 0.0: no -0.0
-        if answers:
-            return prompts.messages(agent, state, answers, position)
-        made = prompts.messages(agent, state, ["decision"], position)
-        made[0] = {
-            "role": "system",
-            "content": f"You are the {agent} agent of a trading team. Answer with your decision.",
-        }
-        return made
+        return prompts.messages(agent, state, answers or (), position if role == "trader" else None)
 
-    prompt_of.__qualname__ = f"asking({agent!r})"
+    prompt_of.__qualname__ = f"asking({agent!r}, {role!r})"
     return prompt_of
 
 
-TRADER = asking("trader")  # a slot of the agent named trader; run_round asks by its `agent`
+TRADER = asking("trader", "trader")  # the slot of the agent named trader; run_round asks by `agent`, `role`
 
 
 class Llm:
@@ -65,19 +58,12 @@ class Llm:
         (self.torch,) = need("rl-llm", "torch", what="a language-model slot")
         self.model, self.tokenizer, self.device = model, tokenizer, device
         self._first: dict[tuple[str, ...], list[int]] = {}
-        # A tokenizer that starts every text with its start token has it written at the start of
-        # a prompt without a chat template; one that defines a start token but never adds it does not.
-        start = getattr(tokenizer, "bos_token_id", None)
-        added = tokenizer("x")["input_ids"] if start is not None else []
-        self._start = tokenizer.bos_token if added and added[0] == start else ""
 
     def render(self, prompt: list[dict[str, str]]) -> str:
-        """The prompt as the text the model reads, the assistant's turn opened: through the chat
-        template, or, without one, the messages' text, after the start token if the tokenizer
-        adds one. Either way the text holds every special token, so it is read without adding any."""
-        if getattr(self.tokenizer, "chat_template", None):
-            return self.tokenizer.apply_chat_template(prompt, tokenize=False, add_generation_prompt=True)
-        return self._start + "\n\n".join(message["content"] for message in prompt) + "\n"
+        """The prompt as the text the model reads, its turn opened, as the agent runtime renders
+        it (`milli_rl.prompts.render`). The text holds every special token, so it is read without
+        adding any."""
+        return prompts.render(self.tokenizer, prompt)
 
     def encode(self, texts: Sequence[str]) -> dict[str, Any]:
         """Token ids, padded on the left, with the attention mask and each token's place in its
