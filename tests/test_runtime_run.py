@@ -530,3 +530,10 @@ def test_a_share_of_another_kind_of_number_is_kept_as_a_plain_number(tmp_path):
     backtest(config, tmp_path, journal, t("11:00"), t("13:00"), team=team, sources=hand())
     answers = [d.answer for d in journal.decisions()]
     assert answers == [0.5, 0.5] and all(type(a) is float for a in answers)
+
+
+def test_a_team_with_no_trader_decides_at_its_first_agent_s_step(tmp_path):
+    news = {"model": "rule:flat", "answers": ["quiet", "alert"], "env": {"step": "4h", "horizon": "4h"}}
+    config = loads(tmp_path, {"news": news, "sentiment": {**SENTIMENT, "env": {"step": "4h", "horizon": "4h"}}})
+    ran = backtest(config, tmp_path, Journal(), BEGINS + timedelta(hours=24), BEGINS + timedelta(hours=48))
+    assert (ran.step, ran.moments, ran.decisions, ran.orders) == ("4h", 6, 12, 0)
