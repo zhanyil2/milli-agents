@@ -8,8 +8,9 @@ fewer bars are known, then the position, clipped to -10 to 10 (an account worth 
 holds a share without bound). The arithmetic is division, subtraction and comparison only,
 which give the same bits on every system.
 
-`VERSION` names this definition: a policy records the one it learned on, and one that learned
-on another is refused, not run on numbers it never saw.
+`VERSION` names this definition, for a saved policy to record the one it learned on so that one
+learned on another can be refused rather than run on numbers it never saw. Nothing checks it
+yet: an ONNX file carries no version, and is run as it is.
 """
 
 from __future__ import annotations

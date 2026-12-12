@@ -184,7 +184,7 @@ class Team:
                 if heard:
                     seen["others"] = {name: said[name][0] for name in heard}
                 if shown != position:
-                    seen["position"] = shown  # an order was still waiting
+                    seen["position"] = shown  # an order was still waiting: exact, before it is written or clipped
                 decision = Decision(at, member.name, answer, asset, member.model.version, position, seen)
                 said[member.name] = (answer, meant)
                 yield decision, member, meant

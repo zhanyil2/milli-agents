@@ -3,7 +3,9 @@
 A slot learns on these messages and runs on them, so at run time a model is asked exactly
 what it was trained on. They are built from a state (`View.state`: what was known at the
 moment) and from nothing else of the market, and written the same way on every system:
-times as the journal writes them, numbers as Python's shortest form that reads back the same.
+times as the journal writes them, numbers as Python's shortest form that reads back the same,
+the position first rounded to two places (as training draws it: a share after costs is no
+number a slot ever saw).
 
 A slot with a fixed set of answers is read by the first token of each answer (`first_tokens`):
 the all-answers update raises the probability of those tokens, and the runtime picks the
