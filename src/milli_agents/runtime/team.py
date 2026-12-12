@@ -12,6 +12,7 @@ hold (`keep`, or an answer with no meaning, holds what is held), and a policy gi
 from __future__ import annotations
 
 import numbers
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -133,11 +134,11 @@ class Team:
     def names(self) -> list[str]:
         return [member.name for member in self.members]
 
-    def decide(self, view: View, assets: tuple[str, ...], account: Account) -> list[tuple[Decision, Member, Any]]:
+    def decide(self, view: View, assets: tuple[str, ...], account: Account) -> Iterator[tuple[Decision, Member, Any]]:
         """What each agent decides at the view's moment about each asset whose price is known
-        then: the decision, its agent, and what its answer means (the share a trader holds)."""
+        then: the decision, its agent, and what its answer means (the share a trader holds),
+        each as soon as it is made, so that what was asked before a model fails is kept."""
         at = view.at
-        made: list[tuple[Decision, Member, Any]] = []
         for asset in sorted(assets):
             priced = view.price(asset)
             if priced is None:
@@ -170,8 +171,7 @@ class Team:
                     seen["others"] = {name: said[name][0] for name in heard}
                 decision = Decision(at, member.name, answer, asset, member.model.version, position, seen)
                 said[member.name] = (answer, meant)
-                made.append((decision, member, meant))
-        return made
+                yield decision, member, meant
 
     @staticmethod
     def _meant(member: Member, answer: Any) -> Any:
