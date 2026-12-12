@@ -51,6 +51,7 @@ def _moved(price: int, move: int) -> int:
 
 @adapter("synthetic")
 class Synthetic(Source):
+    at_hand = True
     terms = Terms(
         of="no one",
         relies_on=(

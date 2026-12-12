@@ -40,7 +40,9 @@ def loads(tmp_path, agents, data=None):
 
 
 class Hand(Source):
-    """A source that gives the bars and items it is made with."""
+    """A source that gives the bars and items it is made with: its data is at hand."""
+
+    at_hand = True
 
     def __init__(self, given_bars, given_items=()):
         super().__init__("hand", None)
@@ -68,7 +70,7 @@ def test_the_agents_decide_in_turn_and_each_is_shown_what_it_listens_to(tmp_path
     team = Team(loads(tmp_path, {"trader": TRADER, "sentiment": SENTIMENT}), tmp_path)
     assert team.names == ["sentiment", "trader"]
     account = PaperBroker(market()).account(t("11:00"))
-    made = team.decide(market().view(t("11:00")), ("BTC",), account)
+    made = list(team.decide(market().view(t("11:00")), ("BTC",), account))
     (said, _, meant_s), (traded, _, meant_t) = made
     assert (said.agent, said.answer, said.version, said.position, meant_s) == (
         "sentiment",
@@ -86,7 +88,9 @@ def test_follow_follows_the_first_agent_it_listens_to_not_the_first_to_decide(tm
     news = {"model": "rule:flat", "answers": ["quiet", "alert"]}
     trader_ = {**TRADER, "listens_to": ["sentiment", "news"]}
     config = loads(tmp_path, {"news": news, "sentiment": SENTIMENT, "trader": trader_})
-    made = Team(config, tmp_path).decide(market().view(t("11:00")), ("BTC",), PaperBroker(market()).account(t("11:00")))
+    made = list(
+        Team(config, tmp_path).decide(market().view(t("11:00")), ("BTC",), PaperBroker(market()).account(t("11:00")))
+    )
     assert [(d.agent, d.answer) for d, _, _ in made] == [
         ("news", "quiet"),
         ("sentiment", "positive"),
@@ -98,8 +102,8 @@ def test_follow_follows_the_first_agent_it_listens_to_not_the_first_to_decide(tm
 def test_an_asset_with_no_price_yet_is_not_decided_on_and_an_agent_keeps_to_its_assets(tmp_path):
     team = Team(loads(tmp_path, {"sentiment": {**SENTIMENT, "assets": ["ETH"]}, "trader": trader()}), tmp_path)
     account = PaperBroker(market()).account(t("09:30"))
-    assert team.decide(market().view(t("09:30")), ("BTC",), account) == []
-    made = team.decide(market().view(t("12:00")), ("BTC",), PaperBroker(market()).account(t("12:00")))
+    assert list(team.decide(market().view(t("09:30")), ("BTC",), account)) == []
+    made = list(team.decide(market().view(t("12:00")), ("BTC",), PaperBroker(market()).account(t("12:00"))))
     assert [decision.agent for decision, _, _ in made] == ["trader"]
 
 
@@ -156,10 +160,10 @@ def test_a_policy_must_give_a_share_and_a_chooser_text(tmp_path):
         team = Team(loads(tmp_path, {"trader": trader()}), tmp_path, load=lambda *a, value=value, **k: Gives(value))
         team.members[0].answers = None
         with pytest.raises(ModelError, match=said):
-            team.decide(market().view(t("12:00")), ("BTC",), PaperBroker(market()).account(t("12:00")))
+            list(team.decide(market().view(t("12:00")), ("BTC",), PaperBroker(market()).account(t("12:00"))))
     team = Team(loads(tmp_path, {"trader": trader()}), tmp_path, load=lambda *a, **k: Gives(1.0))
     with pytest.raises(ModelError, match="answered 1.0, which is not text"):
-        team.decide(market().view(t("12:00")), ("BTC",), PaperBroker(market()).account(t("12:00")))
+        list(team.decide(market().view(t("12:00")), ("BTC",), PaperBroker(market()).account(t("12:00"))))
 
 
 # ------------------------------------------------------------------ moments
@@ -410,6 +414,8 @@ def test_loading_takes_the_agent_s_settings(tmp_path):
 class Stretched(Hand):
     """A hand source that, as an API, is asked for a stretch with a start and an end."""
 
+    at_hand = False
+
     def bars(self, start=None, end=None):
         from milli_agents.sources import DataError
 
@@ -549,11 +555,30 @@ def test_a_model_that_cannot_answer_stops_the_run_with_what_it_did_until_then(tm
         assert ran.failed and ran.stopped == (
             "at 2026-03-02T13:00:00Z, anthropic did not answer trader: answered 529 Overloaded"
         )
-        assert [d.at for d in journal.decisions()] == [t("11:00"), t("12:00")]  # a moment decides all or nothing
+        assert [d.at for d in journal.decisions()] == [t("11:00"), t("12:00")]
         assert ran.decisions == 2 and ran.moments == 4 and (ran.orders, ran.filled) == (1, 0)
         assert journal.outcomes(kind="fill") == []  # the order of 12:00 fills at 13:05, after it stopped
         done.append(ran.worth)
     assert done[0] == done[1]
+
+
+def test_the_decisions_made_at_a_moment_before_a_model_fails_are_kept(tmp_path):
+    config = loads(tmp_path, {"trader": trader(env={"horizon": "1h"})})
+    sources = {"hand": Hand(bars("BTC") + bars("ETH"))}
+    kept = []
+    for run in ("backtest", "paper"):
+        team = Team(config, tmp_path, load=lambda *a, **k: _Fails(6))  # at 12:00, after BTC, about ETH
+        journal = Journal()
+        if run == "backtest":
+            ran = backtest(config, tmp_path, journal, t("10:00"), t("14:00"), team=team, sources=sources)
+        else:
+            clock = ReplayClock(t("10:00"))
+            ran = paper(config, tmp_path, journal, t("10:00"), t("14:00"), clock=clock, team=team, sources=sources)
+        assert ran.failed and ran.decisions == 5
+        assert [(d.at, d.asset) for d in journal.decisions()][-1] == (t("12:00"), "BTC")  # asked, so kept
+        fills = sorted((o.name, o.at, o.value) for o in journal.outcomes(kind="fill"))
+        kept.append((_decided(journal), fills, ran.worth, ran.filled))
+    assert kept[0] == kept[1]  # the returns differ: a backtest knows those after it stopped
 
 
 def test_paper_stops_once_an_outside_llm_has_been_asked_its_most_calls(tmp_path, monkeypatch):
@@ -673,7 +698,10 @@ def _first_state(tmp_path, config, sources, start, end=None):
 
 
 class Counted(Hand):
-    """A hand source that counts the stretches it is asked for, and refuses those before `earliest`."""
+    """A hand source asked for a stretch, as an exchange is: it counts the stretches it is asked
+    for, and refuses those that start before `earliest`."""
+
+    at_hand = False
 
     def __init__(self, given_bars, given_items=(), earliest=None):
         super().__init__(given_bars, given_items)
@@ -714,7 +742,7 @@ def test_the_first_states_show_every_bar_of_a_market_closed_at_weekends(tmp_path
     assert len(whole["bars"]) == 24 and shown == whole
 
 
-def test_each_source_is_pulled_as_far_back_as_it_needs_and_one_that_refuses_gives_what_it_can(tmp_path):
+def test_data_at_hand_is_pulled_whole_and_a_source_asked_for_a_stretch_once_from_its_estimate(tmp_path):
     from milli_agents.sources import Bar
 
     start = BEGINS + timedelta(days=40)
@@ -731,26 +759,53 @@ def test_each_source_is_pulled_as_far_back_as_it_needs_and_one_that_refuses_give
     sources = {"daily": Hand(daily), "kraken": kraken}
     backtest(config, tmp_path, Journal(), start, start + timedelta(days=1), team=team, sources=sources)
     shown = {ask.state["asset"]: len(ask.state["bars"]) for ask in asks}
-    assert shown == {"ETH": 24, "BTC": 14}  # it refused 52 minutes: the state shows what it gave
-    assert kraken.asked[-2:] == [start - timedelta(minutes=52), start - timedelta(minutes=26)]
+    assert shown == {"ETH": 24, "BTC": 14}  # (24 + 2) minutes of every other minute
+    assert kraken.asked == [start - timedelta(minutes=26)]
 
 
-def test_a_source_is_widened_only_while_the_states_lack_what_it_gives(tmp_path):
-    from milli_agents.sources import NewsItem
+def test_a_pair_with_little_history_is_asked_once_in_a_backtest_and_from_the_same_start_on_paper(tmp_path):
+    from milli_agents.sources import Bar
 
-    start = BEGINS + timedelta(days=7)
-    prices = Counted(Market.pull(_made_up(tmp_path)).view(start + timedelta(days=2)).bars("BTC-USD"))
-    two = [NewsItem(f"n{n}", start - timedelta(hours=n), "wire", "BTC-USD", title="BTC up") for n in (1, 2)]
-    news, eth = Counted([], two), Counted([], [NewsItem("e", start - timedelta(hours=1), "wire", "ETH", title="ETH")])
+    start = BEGINS + timedelta(days=40)
+    listed = [
+        Bar("BTC", start + timedelta(hours=h), 100.0 + h, start=start + timedelta(hours=h - 1)) for h in range(-4, 9)
+    ]
+    config = loads(tmp_path, {"trader": trader(env={"horizon": "1h"})})
+    for run in ("backtest", "paper"):
+        exchange = Counted(listed)
+        exchange.settings = type("Settings", (), {"bar": "1h"})()
+        if run == "backtest":
+            backtest(config, tmp_path, Journal(), start, start + timedelta(hours=3), sources={"x": exchange})
+            assert exchange.asked == [start - timedelta(hours=26)]
+        else:
+            clock = ReplayClock(start)
+            paper(config, tmp_path, Journal(), start, start + timedelta(hours=3), clock=clock, sources={"x": exchange})
+            assert exchange.asked == [start - timedelta(hours=26)] * 4  # each moment, and the end
+
+
+def test_the_first_states_of_data_at_hand_show_what_the_whole_data_shows(tmp_path):
+    from milli_agents.sources import Bar, NewsItem
+
+    monday = BEGINS + timedelta(days=42)  # a Monday, 00:00
+    hours = [monday - timedelta(hours=h) for h in range(1, 24 * 9)]
+    btc = [Bar("BTC", at, 100.0, start=at - timedelta(hours=1)) for at in hours]
+    spy = [
+        Bar("SPY", at, 50.0, start=at - timedelta(hours=1)) for at in hours if at.weekday() < 5 and 14 <= at.hour <= 21
+    ]
+    old = [NewsItem(f"b{h}", monday - timedelta(hours=h), "wire", "BTC", title="up") for h in range(48, 72, 2)]
+    new = [NewsItem(f"e{h}", monday - timedelta(minutes=20 * h), "wire", "ETH", title="up") for h in range(12)]
     config = loads(tmp_path, {"trader": trader(env={"items_shown": 10})})
-    sources = {"prices": prices, "news": news, "eth": eth}
-    backtest(config, tmp_path, Journal(), start, start + timedelta(hours=3), sources=sources)
-    assert len(prices.asked) == 2  # its estimate holds the bars; it gives no items: then the run
-    assert len(eth.asked) == 2  # its items are about an asset the market has no prices of
-    assert len(news.asked) == 14  # 2 items of 10: its estimate, doubled a dozen times, then the run
+    asks: list[Ask] = []
+    team = Team(config, tmp_path, load=lambda *a, **k: _Recorder(asks))
+    sources = {"hand": Hand(btc + spy, old + new)}
+    backtest(config, tmp_path, Journal(), monday, monday + timedelta(hours=1), team=team, sources=sources)
+    whole = Market.pull(sources).view(monday)
+    shown = {ask.state["asset"]: ask.state for ask in asks}
+    assert shown == {asset: whole.state(asset, bars=24, items=10) for asset in ("BTC", "SPY")}
+    assert len(shown["SPY"]["bars"]) == 24 and len(shown["BTC"]["items"]) == 10  # Friday's bars, items of days ago
 
 
-def test_a_source_that_states_no_bar_is_pulled_back_until_it_gives_its_bars(tmp_path):
+def test_data_at_hand_is_pulled_whole_whatever_its_bar(tmp_path):
     from milli_agents.sources import Bar
 
     weekly = [
@@ -761,7 +816,7 @@ def test_a_source_that_states_no_bar_is_pulled_back_until_it_gives_its_bars(tmp_
     team = Team(config, tmp_path, load=lambda *a, **k: _Recorder(asks))
     start = BEGINS + timedelta(weeks=10)
     backtest(config, tmp_path, Journal(), start, start + timedelta(weeks=1), team=team, sources={"h": Hand(weekly)})
-    assert len(asks[0].state["bars"]) == 3  # a day before the first moment holds none of them
+    assert len(asks[0].state["bars"]) == 3
 
 
 def test_history_pulls_every_source_from_that_long_before(tmp_path):
@@ -772,37 +827,18 @@ def test_history_pulls_every_source_from_that_long_before(tmp_path):
     assert froms == {"a": t("08:00"), "b": t("08:00")}
 
 
-def _made_up(tmp_path):
-    from milli_agents.sources import open_sources
-
-    return open_sources(loads(tmp_path, {"trader": trader()}), tmp_path)
-
-
 def test_the_run_says_how_many_times_the_worth_the_trader_can_hold(tmp_path):
     config = loads(tmp_path, {"trader": trader()})
     ran = backtest(
         config, tmp_path, Journal(), t("10:00"), t("12:00"), sources={"hand": Hand(bars("BTC") + bars("ETH"))}
     )
     assert (ran.assets, ran.most_held) == (2, 1.0)
+    late = {"hand": Hand(bars("BTC") + bars("ETH", closes={"13:00": 50.0, "14:00": 55.0}))}
+    tested = backtest(config, tmp_path, Journal(), t("10:00"), t("12:00"), sources=late)
+    papered = paper(config, tmp_path, Journal(), t("10:00"), t("12:00"), clock=ReplayClock(t("10:00")), sources=late)
+    assert tested.assets == papered.assets == 1  # ETH, known only after the end, was never decided on
     halves = loads(tmp_path, {"trader": {**trader(), "model": "x", "means": {"long": 0.25, "short": -0.5}}})
     team = Team(halves, tmp_path, load=lambda *a, **k: Rule("flat"))
     assert team.most_held == 0.5
     team.members[0].answers = None  # a policy gives the share itself, up to all of the worth
     assert team._most_held() == 1.0
-
-
-def test_a_source_whose_older_items_are_newer_than_another_s_is_pulled_back_for_them(tmp_path):
-    from milli_agents.sources import Bar, NewsItem
-
-    start = BEGINS + timedelta(days=30)
-    hours = range(48)
-    prices = Hand([Bar("BTC", start - timedelta(hours=h), 100.0, start=start - timedelta(hours=h + 1)) for h in hours])
-    quick = Hand([], [NewsItem(f"q{h}", start - timedelta(hours=h), "wire", "BTC", title="up") for h in (1, 36)])
-    slow = Hand(
-        [], [NewsItem(f"s{h}", start - timedelta(hours=h), "desk", "BTC", title="up") for h in range(40, 130, 9)]
-    )
-    slow.settings = type("Settings", (), {"bar": "1d"})()  # first pulled 26 days back: all 10 of its items
-    config = loads(tmp_path, {"trader": trader(env={"items_shown": 10})})
-    sources = {"prices": prices, "quick": quick, "slow": slow}
-    shown, whole = _first_state(tmp_path, config, sources, start)
-    assert "q36" in [item["id"] for item in whole["items"]] and shown == whole

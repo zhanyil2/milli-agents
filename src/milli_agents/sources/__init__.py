@@ -244,6 +244,9 @@ class Source:
     without one of them, from the first or to the last that the source has."""
 
     terms: ClassVar[Terms]
+    # Whether all of its data is at hand, so that a pull with no start is cheap: a file, made-up
+    # data. A source asked for a stretch over the network (an API, an exchange) is not.
+    at_hand: ClassVar[bool] = False
 
     def __init__(self, name: str, settings: Any, folder: Path | None = None, *, fetch=None, now=None, sleep=None):
         self.name, self.settings, self.folder = name, settings, folder

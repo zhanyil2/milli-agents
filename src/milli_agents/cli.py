@@ -234,8 +234,8 @@ def _journal(args: argparse.Namespace) -> int:
 
 
 HISTORY = (
-    "how much data before the start is pulled from every source; left out: from each, as far back as "
-    "the first states need for all their bars and items"
+    "how much data before the start is pulled from every source; left out: data at hand (a file, made-up "
+    "data) whole, and a source asked for a stretch from as far back as the agents' bars_shown take"
 )
 
 
