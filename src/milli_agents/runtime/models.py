@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from milli_rl.features import VERSION as FEATURES
 from milli_rl.features import vector
 from milli_rl.prompts import first_tokens, messages, parse, render
 
@@ -379,7 +380,9 @@ def _extra(name: str) -> ModelError:
 
 class OnnxPolicy:
     """A policy in an ONNX file, shown `milli_rl.features` of the latest `bars` bars. Its first
-    output is a share for a policy (clipped to -1 to 1), or a score per answer."""
+    output is a share for a policy (clipped to -1 to 1), or a score per answer. Its metadata says
+    which definition of the features it learned on (`features_version`, as the trainers write it):
+    a file without it, or learned on another, is refused rather than run on numbers it never saw."""
 
     def __init__(self, path: Path, named: str, bars: int):
         try:
@@ -392,6 +395,18 @@ class OnnxPolicy:
             self.session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
         except Exception as error:
             raise ModelError(f"{named} cannot be read as ONNX: {type(error).__name__}") from None
+        said = self.session.get_modelmeta().custom_metadata_map.get("features_version")
+        if said is None:
+            raise ModelError(
+                f"{named} does not say which features it learned on: an ONNX policy carries "
+                f'features_version "{FEATURES}" in its metadata, as the trainers write it '
+                f'(for a file of your own: onnx.helper.set_model_props(model, {{"features_version": "{FEATURES}"}}))'
+            )
+        if said != str(FEATURES):
+            raise ModelError(
+                f"{named} learned on features version {' '.join(said.split())[:40]!r}, and the runtime "
+                f"shows version {FEATURES}: export it again from a policy trained on version {FEATURES}"
+            )
         self.input = self.session.get_inputs()[0]
         self.version = f"onnx:sha256:{_digest(_onnx_files(path, named))}"
 

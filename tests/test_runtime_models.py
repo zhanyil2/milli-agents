@@ -335,7 +335,7 @@ def test_own_code_loads_its_artifact_and_acts(tmp_path):
 # ------------------------------------------------------------------ an ONNX file
 
 
-def _onnx(path: Path, weights: list[list[float]], bias: list[float]) -> Path:
+def _onnx(path: Path, weights: list[list[float]], bias: list[float], features: str | None = "1") -> Path:
     onnx = pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     from onnx import TensorProto, helper
@@ -353,8 +353,31 @@ def _onnx(path: Path, weights: list[list[float]], bias: list[float]) -> Path:
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
     model.ir_version = 7
+    if features is not None:  # the features it learned on, as the trainers write it
+        helper.set_model_props(model, {"features_version": features})
     onnx.save(model, str(path))
     return path
+
+
+def test_an_onnx_policy_must_say_it_learned_on_the_features_the_runtime_shows(tmp_path):
+    from milli_rl.features import VERSION
+
+    _onnx(tmp_path / "said.onnx", [[0.0], [10.0], [0.0]], [0.0], features=str(VERSION))
+    assert load_model("said.onnx", tmp_path, "trader", bars=3).answer(ask(answers=None)) is not None
+    _onnx(tmp_path / "unsaid.onnx", [[0.0], [10.0], [0.0]], [0.0], features=None)
+    with pytest.raises(ModelError) as caught:
+        load_model("unsaid.onnx", tmp_path, "trader", bars=3)
+    assert str(caught.value) == (
+        "unsaid.onnx does not say which features it learned on: an ONNX policy carries features_version "
+        f'"{VERSION}" in its metadata, as the trainers write it (for a file of your own: '
+        f'onnx.helper.set_model_props(model, {{"features_version": "{VERSION}"}}))'
+    )
+    for other in [str(VERSION + 1), "0", " 1", "1.0", ""]:
+        _onnx(tmp_path / "other.onnx", [[0.0], [10.0], [0.0]], [0.0], features=other)
+        with pytest.raises(
+            ModelError, match=f"other.onnx learned on features version .*, and the runtime shows version {VERSION}"
+        ):
+            load_model("other.onnx", tmp_path, "trader", bars=3)
 
 
 def test_an_onnx_policy_is_shown_the_features_and_gives_a_share_or_an_answer(tmp_path):
