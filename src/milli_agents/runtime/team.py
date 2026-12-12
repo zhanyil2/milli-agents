@@ -5,8 +5,9 @@ after the agents it listens to, and is shown their answers. As in the environmen
 comes every step whatever the bars: on a market that is closed, or whose data has stopped, the
 latest price known is the price. Each is shown the state known then
 (its env's `bars_shown` and `items_shown`) and nothing later. The trader is also shown the share
-of the worth it holds, orders still waiting counted (as training shows it), and its answer sets
-the position: an answer's meaning is the share to
+of the worth it holds, orders still waiting counted (as training shows it; the journal keeps the
+share held, and the shown one in `seen` when an order was waiting), and its answer sets the
+position: an answer's meaning is the share to
 hold (`keep`, or an answer with no meaning, holds what is held), and a policy gives the share.
 """
 
@@ -68,7 +69,7 @@ def runnable(config: Config) -> list[str]:
             gives_a_share = agent.role == "trader" and (kind == "onnx" or algo == "custom")
             if not gives_a_share:
                 problems.append(f"agents.{name}.answers: is required to run: say what this agent may answer")
-        if slot is not None and agent.listens_to:
+        if algo in ("all_answers", "grpo", "custom") and agent.listens_to:  # a policy is shown numbers only
             problems.append(
                 f"agents.{name}.listens_to: a slot trains {name} on episodes that show no other agents' answers "
                 "yet (step RL-16), so its model would be asked what it never saw: leave listens_to out"
@@ -154,20 +155,24 @@ class Team:
                 if member.assets is not None and asset not in member.assets:
                     continue
                 state = view.state(asset, bars=member.env.bars_shown, items=member.env.items_shown)
-                position = None
-                if member.role == "trader":  # orders still waiting counted, as training shows the share
-                    held = account.positions.get(asset, 0.0)
+                position = shown = None
+                if member.role == "trader":
+                    # The journal keeps the share held, as the environment and the rewards read it; the
+                    # trader is shown it with orders still waiting counted, as training shows it.
+                    held = kept = account.positions.get(asset, 0.0)
                     for waiting in account.pending:
                         if waiting.asset == asset:
-                            held = held + waiting.quantity
-                    position = held * priced.close / account.equity if account.equity > 0 else 0.0
+                            kept = kept + waiting.quantity
+                    worth = account.equity
+                    position = held * priced.close / worth if worth > 0 else 0.0
+                    shown = kept * priced.close / worth if worth > 0 else 0.0
                 heard = [name for name in member.listens_to if name in said]
                 ask = Ask(
                     member.name,
                     state,
                     member.answers,
                     member.means,
-                    position,
+                    shown,
                     {name: said[name][0] for name in heard},
                     {name: said[name][1] for name in heard},
                 )
@@ -178,6 +183,8 @@ class Team:
                 seen: dict[str, Any] = {"bars": len(state["bars"]), "items": [item["id"] for item in state["items"]]}
                 if heard:
                     seen["others"] = {name: said[name][0] for name in heard}
+                if shown != position:
+                    seen["position"] = shown  # an order was still waiting
                 decision = Decision(at, member.name, answer, asset, member.model.version, position, seen)
                 said[member.name] = (answer, meant)
                 yield decision, member, meant

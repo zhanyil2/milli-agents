@@ -168,6 +168,8 @@ def test_an_agent_a_slot_trains_cannot_listen_yet(tmp_path):
         "agents.news.listens_to: a slot trains news on episodes that show no other agents' answers yet "
         "(step RL-16), so its model would be asked what it never saw: leave listens_to out"
     ]
+    trading = {"trader": {"model": "m.onnx", "role": "trader", "listens_to": ["sentiment"]}, "sentiment": SENTIMENT}
+    Team(_slotted_config(tmp_path, trading, {"trader": "ppo"}), tmp_path, load=lambda *a, **k: Rule("flat"))
 
 
 def test_a_slot_trained_by_grpo_means_its_whole_answer_as_one_word_as_its_rewards_read_it(tmp_path):
@@ -194,8 +196,9 @@ def test_the_trader_is_shown_its_share_with_orders_still_waiting_counted(tmp_pat
     journal = Journal()
     backtest(config, tmp_path, journal, t("10:00"), t("11:00"), team=team, sources=hand())
     at_10, at_10_30 = journal.decisions()
-    assert at_10.position == 0.0
-    assert at_10_30.position == pytest.approx(1.0)  # bought at 10:00, filling only with the bar of 11:00
+    assert (at_10.position, at_10.seen) == (0.0, {"bars": 1, "items": []})
+    assert at_10_30.position == 0.0  # bought at 10:00, filling only with the bar of 11:00
+    assert at_10_30.seen["position"] == pytest.approx(1.0)  # what the trader was shown
 
 
 def test_a_policy_must_give_a_share_and_a_chooser_text(tmp_path):
@@ -316,6 +319,53 @@ def test_the_runtime_trades_as_the_environment_a_slot_learns_in(tmp_path):
     assert by_run == by_env
     assert ran.worth == worth
     assert [d.position for d in journal.decisions()] == shown  # the position, as the environment shows it
+
+
+def test_with_a_step_shorter_than_the_bar_the_journal_keeps_the_held_share_and_the_trader_is_shown_waiting_orders(
+    tmp_path,
+):
+    env = {"fees_bps": 7, "slippage_bps": 3, "bars_shown": 6, "horizon": "4h", "step": "30m"}
+    config = loads(tmp_path, {"trader": trader(env=env)})
+    start, end = BEGINS + timedelta(hours=30), BEGINS + timedelta(hours=90)
+    team, asked = Team(config, tmp_path), []
+    rule = Rule("momentum")
+
+    class Recorded:
+        version = rule.version
+
+        def answer(self, ask):
+            asked.append(ask.position)
+            return rule.answer(ask)
+
+    team.members[0].model = Recorded()
+    journal = Journal()
+    ran = backtest(config, tmp_path, journal, start, end, team=team)
+    from milli_agents.sources import open_sources
+
+    replayed = ReplayEnv(
+        Market.pull(open_sources(config, tmp_path)), "BTC-USD", start, end, config.agents["trader"].env
+    )
+    observation, _ = replayed.reset()
+    done, worth, held, kept = False, None, [], []
+    while not done:
+        account, close = observation["account"], observation["state"]["bars"][-1]["close"]
+        units = account["units"]
+        for waiting in account["pending"]:
+            units = units + waiting["quantity"]
+        held.append(account["position"])
+        kept.append(units * close / account["equity"])
+        said = Ask("trader", observation["state"], tuple(LFS), {}, kept[-1])
+        observation, _, terminated, truncated, info = replayed.step(meaning_of(rule.answer(said), {}))
+        done, worth = terminated or truncated, info["equity"]
+    decided = journal.decisions()
+    assert sum(a != b for a, b in zip(held, kept, strict=True)) > 20  # orders were often still waiting
+    assert [d.position for d in decided] == held
+    assert asked == kept
+    assert [d.seen.get("position", d.position) for d in decided] == kept
+    assert ran.worth == worth
+    by_env = [(o.quantity, o.fill.price, o.fill.fee, o.fill.at) for o in replayed.broker.orders]
+    filled = sorted(journal.outcomes(kind="fill"), key=lambda o: o.at)
+    assert [(f.value["quantity"], f.value["price"], f.value["fee"], f.at) for f in filled] == by_env
 
 
 # ------------------------------------------------------------------ paper held to the backtest
