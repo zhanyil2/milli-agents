@@ -58,6 +58,7 @@ def test_flat_answers_what_means_zero_or_holds_nothing(tmp_path):
     [
         ("13:00", 3, "long"),  # 110 to 120
         ("12:00", 2, "short"),  # 110 to 105
+        ("12:00", 3, "long"),  # 100 to 105, though the last bar fell
         ("10:00", 3, "flat"),  # one bar: no move known
         ("09:00", 3, "flat"),  # no bar at all
     ],
@@ -88,11 +89,13 @@ def test_headline_takes_the_agent_s_own_words_as_well(tmp_path):
     from milli_agents.market import Market
     from milli_agents.sources import Bar, NewsItem
 
-    m = Market(
-        [Bar("BTC", t("10:00"), 100.0, start=t("09:00"))], [NewsItem("x", t("10:00"), "w", "BTC", title="BTC tanks")]
-    )
+    items = [
+        NewsItem("w", t("09:30"), "w", "BTC", title="BTC up"),
+        NewsItem("x", t("10:00"), "w", "BTC", title="BTC tanks"),
+    ]
+    m = Market([Bar("BTC", t("10:00"), 100.0, start=t("09:00"))], items)
     asked = Ask("s", m.view(t("10:00")).state("BTC"), SENTIMENT, {"tanks": -1}, None, {}, {})
-    assert rule("headline", tmp_path).answer(asked) == "negative"
+    assert rule("headline", tmp_path).answer(asked) == "negative"  # the latest of the two
 
 
 @pytest.mark.parametrize(
@@ -109,6 +112,8 @@ def test_follow_holds_what_is_held_when_the_other_says_keep_and_it_can(tmp_path)
     asked = ask(answers=answers, means={"hold": "keep"}, others={"s": "hold"}, meant={"s": "keep"})
     assert rule("follow", tmp_path).answer(asked) == "hold"
     assert rule("follow", tmp_path).answer(ask(others={"s": "hold"}, meant={"s": "keep"})) == "flat"
+    policy = ask(answers=None, position=0.3, others={"s": "hold"}, meant={"s": "keep"})
+    assert rule("follow", tmp_path).answer(policy) == 0.3  # a policy keeps the share it holds
 
 
 # ------------------------------------------------------------------ what cannot be loaded
@@ -465,6 +470,10 @@ def test_an_adapter_runs_on_its_base(tmp_path):
     asked = ask("13:00")
     assert adapter.answer(asked) == _expected(base, asked, adapter=tmp_path / "adapter")
     assert adapter.version != load_model("base", tmp_path, "trader").version
+    changed = transformers.AutoModelForCausalLM.from_pretrained(base)  # the adapter wraps `model` in place
+    changed.lm_head.weight.data[0, 0] += 1.0  # a changed base is a new version of the adapter too
+    changed.save_pretrained(base)
+    assert load_model("adapter", tmp_path, "trader").version != adapter.version
 
 
 def test_an_agent_that_writes_text_gets_what_the_weights_write(tmp_path):
