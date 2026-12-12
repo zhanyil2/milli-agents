@@ -369,15 +369,60 @@ def test_an_onnx_policy_must_say_it_learned_on_the_features_the_runtime_shows(tm
         load_model("unsaid.onnx", tmp_path, "trader", bars=3)
     assert str(caught.value) == (
         "unsaid.onnx does not say which features it learned on: an ONNX policy carries features_version "
-        f'"{VERSION}" in its metadata, as the trainers write it (for a file of your own: '
-        f'onnx.helper.set_model_props(model, {{"features_version": "{VERSION}"}}))'
+        f'"{VERSION}" in its metadata, as the trainers write it (the README says how to add it to a file of your own)'
     )
     for other in [str(VERSION + 1), "0", " 1", "1.0", ""]:
         _onnx(tmp_path / "other.onnx", [[0.0], [10.0], [0.0]], [0.0], features=other)
-        with pytest.raises(
-            ModelError, match=f"other.onnx learned on features version .*, and the runtime shows version {VERSION}"
-        ):
+        with pytest.raises(ModelError) as caught:
             load_model("other.onnx", tmp_path, "trader", bars=3)
+        assert str(caught.value).startswith(f"other.onnx learned on features version {other!r}, and the runtime")
+
+
+def _with_metadata(path: Path, entries: list[tuple[bytes, bytes]]) -> Path:
+    """The ONNX file at `path` with its metadata replaced by `entries`, in order and byte for byte,
+    written straight into the message (ModelProto field 14: key 1, value 2), so not UTF-8 too."""
+    import onnx
+
+    model = onnx.load(str(path))
+    del model.metadata_props[:]
+    data = model.SerializeToString()
+    for key, value in entries:
+        entry = b"\x0a" + bytes([len(key)]) + key + b"\x12" + bytes([len(value)]) + value
+        data += b"\x72" + bytes([len(entry)]) + entry
+    path.write_bytes(data)
+    return path
+
+
+def test_an_onnx_policy_whose_version_is_given_twice_or_whose_metadata_is_not_text_is_refused(tmp_path):
+    for order in [[b"0", b"1"], [b"1", b"0"], [b"1", b"1"]]:
+        _onnx(tmp_path / "twice.onnx", [[0.0], [1.0], [0.0]], [0.0])
+        _with_metadata(tmp_path / "twice.onnx", [(b"features_version", value) for value in order])
+        with pytest.raises(ModelError, match="twice.onnx gives features_version more than once in its metadata"):
+            load_model("twice.onnx", tmp_path, "trader", bars=3)
+    for entries in [[(b"features_version", b"\xff\xfe")], [(b"features_version", b"1"), (b"note", b"\xff\xfe")]]:
+        _onnx(tmp_path / "bytes.onnx", [[0.0], [1.0], [0.0]], [0.0])
+        _with_metadata(tmp_path / "bytes.onnx", entries)
+        with pytest.raises(ModelError, match=r"bytes.onnx: its metadata cannot be read \(UnicodeDecodeError\)"):
+            load_model("bytes.onnx", tmp_path, "trader", bars=3)
+    _onnx(tmp_path / "once.onnx", [[0.0], [1.0], [0.0]], [0.0])
+    _with_metadata(tmp_path / "once.onnx", [(b"note", b"x"), (b"features_version", b"1"), (b"other", b"y")])
+    assert load_model("once.onnx", tmp_path, "trader", bars=3).answer(ask(answers=None)) is not None
+
+
+def test_the_readme_s_way_to_add_the_version_keeps_the_file_s_other_metadata(tmp_path):
+    import re
+
+    import onnx
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    (code,) = re.findall(r"`(m = onnx\.load\(path\);[^`]*)`", readme)
+    path = _with_metadata(_onnx(tmp_path / "own.onnx", [[0.0], [10.0], [0.0]], [0.0]), [(b"author", b"me")])
+    with pytest.raises(ModelError, match="does not say which features"):
+        load_model("own.onnx", tmp_path, "trader", bars=3)
+    exec(code, {"onnx": onnx, "path": str(path)})
+    kept = {p.key: p.value for p in onnx.load(str(path)).metadata_props}
+    assert kept == {"author": "me", "features_version": "1"}
+    assert load_model("own.onnx", tmp_path, "trader", bars=3).answer(ask(answers=None)) is not None
 
 
 def test_an_onnx_policy_is_shown_the_features_and_gives_a_share_or_an_answer(tmp_path):

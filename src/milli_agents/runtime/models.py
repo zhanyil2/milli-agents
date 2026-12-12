@@ -364,6 +364,17 @@ def onnx_locations(model: bytes) -> list[str]:
     return sorted(found)
 
 
+def onnx_metadata_keys(model: bytes) -> list[bytes]:
+    """The keys of an ONNX model's metadata, each as often as the file gives it (ModelProto:
+    metadata_props = 14, of StringStringEntryProto: key 1, value 2). onnxruntime keeps the last of
+    a key given twice, so the runtime counts them here."""
+    keys = []
+    for number, entry in _parts(memoryview(model)):
+        if number == 14:
+            keys.append(bytes(dict(_parts(entry)).get(1, b"")))
+    return keys
+
+
 def _onnx_files(path: Path, named: str) -> list[tuple[str, Path]]:
     """An ONNX file, under a fixed name so that a renamed copy is the same version, and the files
     of weights it names, each under the name it gives it."""
@@ -395,17 +406,23 @@ class OnnxPolicy:
             self.session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
         except Exception as error:
             raise ModelError(f"{named} cannot be read as ONNX: {type(error).__name__}") from None
-        said = self.session.get_modelmeta().custom_metadata_map.get("features_version")
+        try:
+            twice = onnx_metadata_keys(path.read_bytes()).count(b"features_version") > 1
+            said = self.session.get_modelmeta().custom_metadata_map.get("features_version")
+        except Exception as error:  # metadata that is not UTF-8, or a file onnxruntime read past
+            raise ModelError(f"{named}: its metadata cannot be read ({type(error).__name__})") from None
+        if twice:
+            raise ModelError(f"{named} gives features_version more than once in its metadata")
         if said is None:
             raise ModelError(
                 f"{named} does not say which features it learned on: an ONNX policy carries "
                 f'features_version "{FEATURES}" in its metadata, as the trainers write it '
-                f'(for a file of your own: onnx.helper.set_model_props(model, {{"features_version": "{FEATURES}"}}))'
+                "(the README says how to add it to a file of your own)"
             )
         if said != str(FEATURES):
             raise ModelError(
-                f"{named} learned on features version {' '.join(said.split())[:40]!r}, and the runtime "
-                f"shows version {FEATURES}: export it again from a policy trained on version {FEATURES}"
+                f"{named} learned on features version {said[:40]!r}, and the runtime shows version "
+                f"{FEATURES}: export it again from a policy trained on version {FEATURES}"
             )
         self.input = self.session.get_inputs()[0]
         self.version = f"onnx:sha256:{_digest(_onnx_files(path, named))}"

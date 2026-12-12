@@ -314,7 +314,7 @@ flowchart TB
         direction LR
         B("🏦 Paper broker<br/>fills at the next bar") --> J("📒 Journal<br/>decisions · fills · returns")
     end
-    %% The colours of the first diagram: knowing (blue), then acting and recording (indigo).
+    %% The colours of the first diagram: knowing in blue, the agents in indigo, the orders and the record outlined in indigo.
     classDef know fill:#0969da,stroke:#0969da,color:#ffffff
     classDef act fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
     classDef box fill:#5a5fd614,stroke:#5a5fd6,stroke-width:1.5px,rx:10,ry:10
@@ -359,7 +359,7 @@ An agent's settings for running:
 |---|---|---|
 | `rule:flat` · `rule:momentum` · `rule:headline` · `rule:follow` | A fixed rule: hold nothing; the way the closes shown moved; the first word with a meaning in the latest headline about the asset; the way of the first agent it listens to. | nothing |
 | `anthropic:<model>`, such as `anthropic:claude-haiku-5-5` | An outside LLM, asked at temperature 0 with your own key, from `ANTHROPIC_API_KEY`, or from the system's key store under `milli-agents` / `anthropic` when keyring is installed (`pip install keyring`). A key with a line end, a space or a control character is refused. It does not learn, so no slot can train it. A failed call is tried once more after 2 seconds, then the run stops; an error never shows the key. | your key; each call costs |
-| a `.onnx` file | A policy shown the moves of the latest `bars_shown` closes and the position (clipped to -10 to 10). One output is the share to hold (clipped to -1 to 1); one output per answer picks the highest. Its metadata says which definition of those numbers it learned on, `features_version` (now `"1"`), as the trainers write it; a file without it, or learned on another, is refused. For a file of your own: `onnx.helper.set_model_props(model, {"features_version": "1"})`. | `run-onnx` |
+| a `.onnx` file | A policy shown the moves of the latest `bars_shown` closes and the position (clipped to -10 to 10). One output is the share to hold (clipped to -1 to 1); one output per answer picks the highest. Its metadata says which definition of those numbers it learned on, `features_version` (now `"1"`), as the trainers write it; a file without it, or learned on another, is refused. To add it to a file of your own, keeping its other metadata (`pip install onnx`): `m = onnx.load(path); onnx.helper.set_model_props(m, {**{p.key: p.value for p in m.metadata_props}, "features_version": "1"}); onnx.save(m, path)`. | `run-onnx` |
 | a folder of weights, or of a LoRA adapter on its base | A language model shown the messages a slot is trained on. With fixed answers it gives the one whose first token is the most probable, which is what the all-answers update trains. A slot trained by grpo writes its decision, and the whole of it is read as one word, as its rewards read it (`long, then flat` means nothing). It is shown the messages as its trainer renders them (`milli_rl.prompts.render`: through its chat template, or, without one, joined by blank lines), and downloads nothing: an adapter names its base, and a relative name is read from the adapter's folder. | `run-llm` |
 | `milli/<name>` | A version on Milli: pulling it comes with the milli target (step RL-14). Until then, download its weights and name the folder. | |
 
