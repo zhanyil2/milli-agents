@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from hand_market import market, t
 
-from milli_rl.prompts import first_tokens, messages, parse
+from milli_rl.prompts import first_tokens, messages, parse, render
 
 pytestmark = pytest.mark.portability
 
@@ -71,6 +71,11 @@ def test_two_answers_are_joined_by_or_and_a_position_of_zero_is_shown():
     assert "position: 0.0 of the account's worth" in user
 
 
+def test_an_agent_with_no_answers_is_asked_for_its_decision():
+    system = messages("news", market().view(t("10:00")).state("BTC"), [])[0]["content"]
+    assert system == "You are the news agent of a trading team. Answer with your decision."
+
+
 @pytest.mark.parametrize(
     ("text", "read"),
     [
@@ -110,3 +115,36 @@ def test_first_tokens_tell_the_answers_apart_or_refuse():
         first_tokens(_Words(), ["long", "short", "sell"])
     with pytest.raises(ValueError, match="'' gives no token"):
         first_tokens(_Words(), ["long", ""])
+
+
+@pytest.mark.parametrize(
+    ("held", "shown"),
+    [(0.9966978011010003, "1.0"), (-0.001, "0.0"), (-0.0, "0.0"), (0.5, "0.5"), (-0.333, "-0.33"), (2.0, "2.0")],
+)
+def test_the_position_is_shown_to_two_places_as_training_shows_it(held, shown):
+    user = messages("trader", market().view(t("10:00")).state("BTC"), ANSWERS, position=held)[1]["content"]
+    assert f"position: {shown} of the account's worth" in user
+
+
+class _Tokens:
+    """A tokenizer as `render` reads one: a chat template or none, a start token added or not."""
+
+    def __init__(self, template=None, start=None, adds=False):
+        self.chat_template, self.bos_token_id, self.bos_token, self.adds = template, start, "<s>", adds
+
+    def apply_chat_template(self, said, tokenize, add_generation_prompt):
+        assert (tokenize, add_generation_prompt) == (False, True)
+        return "|".join(m["content"] for m in said) + "|assistant:"
+
+    def __call__(self, text):
+        return {"input_ids": ([self.bos_token_id] if self.adds else []) + [7]}
+
+
+SAID = [{"role": "system", "content": "a"}, {"role": "user", "content": "b"}]
+
+
+def test_messages_are_rendered_through_the_chat_template_or_joined_after_a_start_token_added():
+    assert render(_Tokens(template="t"), SAID) == "a|b|assistant:"
+    assert render(_Tokens(), SAID) == "a\n\nb\n"
+    assert render(_Tokens(start=1, adds=True), SAID) == "<s>a\n\nb\n"
+    assert render(_Tokens(start=1, adds=False), SAID) == "a\n\nb\n"  # a start token defined, never added

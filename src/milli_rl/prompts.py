@@ -3,11 +3,15 @@
 A slot learns on these messages and runs on them, so at run time a model is asked exactly
 what it was trained on. They are built from a state (`View.state`: what was known at the
 moment) and from nothing else of the market, and written the same way on every system:
-times as the journal writes them, numbers as Python's shortest form that reads back the same.
+times as the journal writes them, numbers as Python's shortest form that reads back the same,
+the position first rounded to two places (as training draws it: a share after costs is no
+number a slot ever saw).
 
 A slot with a fixed set of answers is read by the first token of each answer (`first_tokens`):
 the all-answers update raises the probability of those tokens, and the runtime picks the
-answer whose first token is the most probable. Text that a model writes is read by `parse`.
+answer whose first token is the most probable. An outside model's text is read by `parse`. A slot
+that writes its decision (grpo) is read whole, as one word, by `milli_rl.rewards.meaning_of`, as its
+rewards read it.
 """
 
 from __future__ import annotations
@@ -40,15 +44,19 @@ def messages(
 ) -> list[dict[str, str]]:
     """The chat messages of one decision: what `agent` is asked, given the `state` known at the
     moment, the share of the account's worth it held before (`position`, for a trading slot) and
-    what the agents it listens to answered at the same moment (`others`)."""
+    what the agents it listens to answered at the same moment (`others`). With no `answers`, the
+    agent writes text (a slot trained by grpo)."""
     one_word = all(len(str(answer).split()) == 1 for answer in answers)
-    system = (
-        f"You are the {agent} agent of a trading team. "
-        f"Answer with {'one word' if one_word else 'one of these'}: {_choices(answers)}."
-    )
+    if not answers:
+        asked = "Answer with your decision."
+    else:
+        asked = f"Answer with {'one word' if one_word else 'one of these'}: {_choices(answers)}."
+    system = f"You are the {agent} agent of a trading team. {asked}"
     lines = [f"asset: {state['asset']}", f"now: {state['at']}"]
     if position is not None:
-        lines.append(f"position: {_number(position)} of the account's worth")
+        # Two places, as training shows it: a share after costs (0.9966978011010003) is no number
+        # a slot ever saw. + 0.0 writes -0.0 as 0.0.
+        lines.append(f"position: {_number(round(float(position), 2) + 0.0)} of the account's worth")
     if state["bars"]:
         lines.append("bars, oldest first, each at the time it became known:")
         for bar in state["bars"]:
@@ -103,3 +111,17 @@ def first_tokens(tokenizer: Any, answers: Sequence[str]) -> list[int]:
             raise ValueError(f"{other!r} and {answer!r} begin with the same token, so they cannot be told apart")
         tokens.append(ids[0])
     return tokens
+
+
+def render(tokenizer: Any, said: Sequence[Mapping[str, str]]) -> str:
+    """The messages as the text a language model reads, its turn opened: through the tokenizer's
+    chat template, or, without one, the messages' text joined by blank lines, after the start
+    token if the tokenizer starts every text with it. Either way the text holds every special
+    token, so it is encoded without adding any (`add_special_tokens=False`). The trainers and the
+    runtime both render with this, so a model is run on the text it was trained on."""
+    if getattr(tokenizer, "chat_template", None):
+        return tokenizer.apply_chat_template(list(said), tokenize=False, add_generation_prompt=True)
+    start = getattr(tokenizer, "bos_token_id", None)
+    added = tokenizer("x")["input_ids"] if start is not None else []
+    first = tokenizer.bos_token if added and added[0] == start else ""
+    return first + "\n\n".join(message["content"] for message in said) + "\n"
