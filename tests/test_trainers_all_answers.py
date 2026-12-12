@@ -21,7 +21,7 @@ import pytest
 import tiny_llm
 from planted import market, notes, round_of, slot
 
-from milli_rl.prompts import messages
+from milli_rl.prompts import messages, render
 from milli_rl.scoring import walk
 from milli_rl.trainers.all_answers import draw
 from milli_rl.trainers.llm import TRADER, asking
@@ -203,17 +203,21 @@ def test_a_slot_is_asked_with_the_agent_runtime_s_own_messages():
     made = market(1, 1.0, bars=60)
     row = round_of(made, 1)[0][0]
     answers = slot().answers
-    assert asking("analyst")(row.state, 0.5, answers) == messages("analyst", row.state, answers, 0.5)
     assert TRADER(row.state, 0.5, answers) == messages("trader", row.state, answers, 0.5)
-    # A slot that writes text has no answers: the same user line, and a system line asking for a decision.
-    text = asking("analyst")(row.state, 0.5, None)
-    assert text[1] == messages("analyst", row.state, answers, 0.5)[1]
-    assert text[0] == {
-        "role": "system",
-        "content": "You are the analyst agent of a trading team. Answer with your decision.",
-    }
-    assert asking("analyst").__qualname__ == "asking('analyst')"
-    # The share held to two decimals, as training draws it: a share after costs reads the same.
+    assert asking("boss", "trader")(row.state, 0.5, answers) == messages("boss", row.state, answers, 0.5)
+    # The runtime shows the account's position to the trader only: an analyst learns without it.
+    news = asking("news", "analyst")
+    assert news(row.state, 0.5, answers) == messages("news", row.state, answers, None)
+    # A slot that writes text has no answers, and is asked for its decision.
+    assert news(row.state, 0.5, None) == messages("news", row.state, (), None)
+    assert (
+        news(row.state, 0.5, None)[0]["content"]
+        == "You are the news agent of a trading team. Answer with your decision."
+    )
+    assert (news.__qualname__, TRADER.__qualname__) == ("asking('news', 'analyst')", "asking('trader', 'trader')")
+    with pytest.raises(ValueError, match="role 'Trader': an agent's role is analyst or trader"):
+        asking("boss", "Trader")
+    # The share held to two places, as training draws it: a share after costs reads the same.
     assert TRADER(row.state, 0.9966978011010003, answers) == messages("trader", row.state, answers, 1.0)
     assert TRADER(row.state, -0.001, answers) == messages("trader", row.state, answers, 0.0)
     assert TRADER(row.state, None, answers) == messages("trader", row.state, answers, None)
@@ -316,6 +320,9 @@ def test_answers_that_share_a_first_token_are_refused(tmp_path):
     base = tiny_llm.base(tmp_path / "base", ["long flat short"], seed=0)
     model = llm.load(base, None, slot(**SETTINGS).params)
     assert len(set(model.first_tokens(["long", "flat", "short"]))) == 3
+    # The text a model reads is the runtime's rendering of the messages.
+    said = TRADER(round_of(market(1, 1.0, bars=60), 1)[0][0].state, 1.0, ["long", "flat", "short"])
+    assert model.render(said) == render(model.tokenizer, said) and model.render(said).endswith("assistant :")
     with pytest.raises(TrainingError, match="'long' and 'long now' begin with the same token"):
         model.first_tokens(["long", "long now"])
 

@@ -68,14 +68,23 @@ def rounds(tmp_path_factory):
     made = market(1, 1.0, bars=600)
     train, check, rows, stretch = round_of(made, 1)
     # Answers quieted by 0.4: over seeds 1-11 no base answered meaningfully and every candidate
-    # learned to, in 16 steps (a probe on the build host); seed 1 is one of them.
+    # learned to, in 16 steps, asked as an analyst (a probe on the build host); seed 1 is one of them.
     base = tiny_llm.base(folder / "base", ["long flat short"], seed=1, quiet=["long", "flat", "short"], by=0.4)
     kwargs = {"train": train, "validation": check[:12], "scoring_rows": rows[:24], "scoring": stretch, "base": base}
-    first = run_round(writer(), folder / "round1", seed=1, accounts=4, **kwargs)
+    # A slot trained by grpo writes text, so its agent is an analyst, shown no position.
+    asked = {"agent": "news", "role": "analyst"}
+    first = run_round(writer(), folder / "round1", seed=1, accounts=4, **asked, **kwargs)
     second = run_round(
-        writer(), folder / "round2", parent=folder / "round1" / "candidate", seed=2, accounts=4, **kwargs
+        writer(), folder / "round2", parent=folder / "round1" / "candidate", seed=2, accounts=4, **asked, **kwargs
     )
     return {"folder": folder, "base": base, "round1": first, "round2": second, "kwargs": kwargs}
+
+
+def test_a_grpo_round_refuses_a_trader(tmp_path):
+    from milli_rl.trainers import TrainingError, run_round
+
+    with pytest.raises(TrainingError, match="grpo writes text, and a trader answers with a position: its agent is an"):
+        run_round(writer(), tmp_path / "round", train=[], validation=[], scoring_rows=[])  # role trader by default
 
 
 def test_grpo_changes_the_model_and_records_the_share_of_its_steps_without_a_gradient(rounds):
@@ -145,7 +154,8 @@ def test_grpo_trains_a_model_without_a_chat_template(rounds, tmp_path):
     model = llm.load(base, None, writer().params)
     assert model.render([{"role": "system", "content": "a b"}, {"role": "user", "content": "c"}]) == "a b\n\nc\n"
     kwargs = {**rounds["kwargs"], "base": base}
-    done = run_round(writer(steps=2), tmp_path / "round", seed=1, accounts=4, agent="analyst", **kwargs)
+    done = run_round(writer(steps=2), tmp_path / "round", seed=1, accounts=4, agent="news", role="analyst", **kwargs)
     assert len(done.record["training"]["curve"]) == 2
-    # It was asked as the agent runtime asks the analyst's slot.
-    assert done.record["agent"] == "analyst" and done.record["prompt"] == "asking('analyst')"
+    # It was asked as the agent runtime asks the news agent's slot, an analyst's.
+    assert (done.record["agent"], done.record["role"]) == ("news", "analyst")
+    assert done.record["prompt"] == "asking('news', 'analyst')"

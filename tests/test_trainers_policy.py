@@ -140,6 +140,7 @@ def test_a_policy_is_written_as_safetensors_and_loads_back_the_same(ppo_round):
         "algo": "ppo",
         "bars_shown": 3,
         "features": 3,
+        "features_version": 1,
         "format": "milli-agents policy, version 1",
         "net_arch": [16, 16],
         "reward_scale": 100.0,
@@ -160,6 +161,32 @@ def test_a_parent_of_another_algorithm_or_network_is_refused(ppo_round):
         policy.load(ppo(net_arch=[8]), candidate)
     with pytest.raises(TrainingError, match="holds no policy"):
         policy.load(ppo(), ppo_round["folder"])
+
+
+def test_a_round_refuses_a_role_the_runtime_would_not_run_the_slot_in(tmp_path):
+    from milli_rl.trainers import TrainingError, run_round
+
+    parts = {"train": [], "validation": None, "scoring_rows": []}
+    with pytest.raises(TrainingError, match="ppo gives a share of the worth to hold: its agent is the trader"):
+        run_round(ppo(), tmp_path / "a", role="analyst", **parts)
+    with pytest.raises(TrainingError, match="role 'Trader': an agent's role is analyst or trader"):
+        run_round(sac(), tmp_path / "b", role="Trader", **parts)
+
+
+def test_a_policy_that_learned_on_other_features_is_refused(ppo_round, tmp_path):
+    need_extra()
+    import shutil
+
+    from milli_rl.trainers import TrainingError, policy
+
+    for version, said in ((0, "0"), (None, "None")):
+        other = tmp_path / f"v{version}"
+        shutil.copytree(ppo_round["folder"] / "round1" / "candidate", other)
+        settings = json.loads((other / "policy.json").read_text("utf-8"))
+        settings["features_version"] = version
+        (other / "policy.json").write_text(json.dumps(settings), "utf-8")
+        with pytest.raises(TrainingError, match=rf"features_version {said} \(the slot's: 1\)"):
+            policy.load(ppo(), other)
 
 
 def test_sac_trains_from_a_parent_and_records_its_round(tmp_path):
