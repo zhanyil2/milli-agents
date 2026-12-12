@@ -85,6 +85,7 @@ def test_every_default_of_the_learning_part(tmp_path):
         "learning_rate": 1e-4,
         "steps": 200,
         "states_per_step": 64,
+        "update": "advantage",
     }
     assert slot.env.model_dump() == {
         "fees_bps": 5.0,
