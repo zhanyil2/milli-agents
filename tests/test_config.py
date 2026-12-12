@@ -86,7 +86,15 @@ def test_every_default_of_the_learning_part(tmp_path):
         "steps": 200,
         "states_per_step": 64,
     }
-    assert (slot.env.fees_bps, slot.env.slippage_bps, slot.env.horizon) == (5.0, 2.0, "24h")
+    assert slot.env.model_dump() == {
+        "fees_bps": 5.0,
+        "slippage_bps": 2.0,
+        "horizon": "24h",
+        "step": "1h",
+        "cash": 10_000.0,
+        "bars_shown": 24,
+        "items_shown": 10,
+    }
     assert (slot.warm_start, slot.replay_share, slot.target) == ("best_so_far", 0.3, None)
     assert slot.reward[0].weight == 1.0
 
@@ -193,6 +201,13 @@ WRONG = [
     ("optimize.slots.trader.params", {"learning_rate": "fast"}, "optimize.slots.trader.params.learning_rate", ""),
     ("optimize.slots.trader.params", {"num_generations": 8}, "optimize.slots.trader.params.num_generations", "unknown"),
     ("optimize.slots.trader.env.fees_bps", -1, "optimize.slots.trader.env.fees_bps", ""),
+    ("optimize.slots.trader.env.slippage_bps", 10_000, "optimize.slots.trader.env.slippage_bps", "less than 10000"),
+    ("optimize.slots.trader.env.step", "0h", "optimize.slots.trader.env.step", ""),
+    ("optimize.slots.trader.env.cash", 0, "optimize.slots.trader.env.cash", "greater than 0"),
+    ("optimize.slots.trader.env.cash", 1e16, "optimize.slots.trader.env.cash", ""),
+    ("optimize.slots.trader.env.bars_shown", 0, "optimize.slots.trader.env.bars_shown", "greater than or equal to 1"),
+    ("optimize.slots.trader.env.items_shown", -1, "optimize.slots.trader.env.items_shown", ""),
+    ("optimize.slots.trader.env.items_shown", 2.5, "optimize.slots.trader.env.items_shown", ""),
     ("optimize.slots.trader.replay_share", 1, "optimize.slots.trader.replay_share", ""),
     ("optimize.slots.trader.warm_start", "scratch", "optimize.slots.trader.warm_start", "best_so_far"),
     ("optimize.slots.trader.code", "./x.py", "optimize.slots.trader.code", "unknown setting"),
