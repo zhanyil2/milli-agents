@@ -915,6 +915,7 @@ def test_paper_pulls_each_source_at_hand_from_the_oldest_record_of_it_a_state_ca
         _Starts(minutes),
         _Starts([], [NewsItem("x", start - timedelta(days=13), "wire", "XRP", title="XRP")]),
     )
+    later = _Starts([], [NewsItem("y", start + timedelta(minutes=2), "wire", "BTC", title="BTC")])
     config = loads(tmp_path, {"trader": trader(env={"step": "1m", "horizon": "1m", "bars_shown": 24})})
     paper(
         config,
@@ -923,7 +924,8 @@ def test_paper_pulls_each_source_at_hand_from_the_oldest_record_of_it_a_state_ca
         start,
         start + timedelta(minutes=5),
         clock=ReplayClock(start),
-        sources={"prices": prices, "news": news},
+        sources={"prices": prices, "news": news, "later": later},
     )
     assert prices.starts[0] is None and set(prices.starts[1:]) == {start - timedelta(minutes=23)}  # its own 24 bars
     assert set(news.starts[1:]) == {start - timedelta(days=13)}  # the item, about an asset not priced yet
+    assert set(later.starts[1:]) == {start}  # nothing of it is known at the first moment
