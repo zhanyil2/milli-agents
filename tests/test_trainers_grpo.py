@@ -144,5 +144,8 @@ def test_grpo_trains_a_model_without_a_chat_template(rounds, tmp_path):
     base = tiny_llm.base(tmp_path / "plain", ["long flat short"], seed=1, chat=False)
     model = llm.load(base, None, writer().params)
     assert model.render([{"role": "system", "content": "a b"}, {"role": "user", "content": "c"}]) == "a b\n\nc\n"
-    done = run_round(writer(steps=2), tmp_path / "round", seed=1, accounts=4, **{**rounds["kwargs"], "base": base})
+    kwargs = {**rounds["kwargs"], "base": base}
+    done = run_round(writer(steps=2), tmp_path / "round", seed=1, accounts=4, agent="analyst", **kwargs)
     assert len(done.record["training"]["curve"]) == 2
+    # It was asked as the agent runtime asks the analyst's slot.
+    assert done.record["agent"] == "analyst" and done.record["prompt"] == "asking('analyst')"

@@ -38,11 +38,10 @@ from pathlib import Path
 from typing import Any
 
 from ..episodes import Episode
-from ..prompts import PromptOf, default_prompt
 from ..rewards import every_answer
 from ..scoring import mean, single, walk
 from . import TrainingError
-from .llm import Llm, decider
+from .llm import TRADER, Llm, PromptOf, decider
 
 CHECKS = 10  # times a round looks at the validation slice, besides before the first step
 
@@ -104,7 +103,7 @@ def train(
     earlier: Sequence[Episode] = (),
     weights: Sequence[float] | None = None,
     seed: int = 0,
-    prompt_of: PromptOf = default_prompt,
+    prompt_of: PromptOf = TRADER,
 ) -> Trained:
     """Train `llm`'s adapter on `rows` (and a share of `earlier`), and leave it at the
     checkpoint that does best on `validation`: the mean reward of its answers there, the

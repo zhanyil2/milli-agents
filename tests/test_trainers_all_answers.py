@@ -21,9 +21,10 @@ import pytest
 import tiny_llm
 from planted import market, notes, round_of, slot
 
-from milli_rl.prompts import default_prompt
+from milli_rl.prompts import messages
 from milli_rl.scoring import walk
 from milli_rl.trainers.all_answers import draw
+from milli_rl.trainers.llm import TRADER, asking
 
 pytestmark = pytest.mark.portability
 
@@ -36,7 +37,7 @@ def following(decisions, said, way=1) -> float:
 
 
 def texts(*parts):
-    return [m["content"] for rows in parts for r in rows for m in default_prompt(r.state, r.position, slot().answers)]
+    return [m["content"] for rows in parts for r in rows for m in TRADER(r.state, r.position, slot().answers)]
 
 
 @pytest.fixture(scope="module")
@@ -171,7 +172,7 @@ def test_replayed_episodes_are_learned_from_with_their_own_rewards(runs):
     model = llm.load(run["base"], None, replaying.params, seed=SEEDS[0])
     done = train(model, replaying, noise, check, earlier=right, seed=SEEDS[0])
     assert done.record["earlier_episodes"] == len(right) and done.record["replay_share"] == 0.9
-    scored = single(llm.decider(done.llm, replaying, default_prompt), rows, replaying)
+    scored = single(llm.decider(done.llm, replaying, TRADER), rows, replaying)
     assert following(scored.decisions, notes(run["markets"][0])) >= 0.9
 
 
@@ -196,6 +197,26 @@ def test_a_round_s_parts_must_follow_one_another_by_a_horizon(tmp_path):
     # run_round checks before it loads anything.
     with pytest.raises(TrainingError, match="the training part reads prices up to"):
         run_round(trader, tmp_path / "round", train=train, validation=train, scoring_rows=rows, base=None)
+
+
+def test_a_slot_is_asked_with_the_agent_runtime_s_own_messages():
+    made = market(1, 1.0, bars=60)
+    row = round_of(made, 1)[0][0]
+    answers = slot().answers
+    assert asking("analyst")(row.state, 0.5, answers) == messages("analyst", row.state, answers, 0.5)
+    assert TRADER(row.state, 0.5, answers) == messages("trader", row.state, answers, 0.5)
+    # A slot that writes text has no answers: the same user line, and a system line asking for a decision.
+    text = asking("analyst")(row.state, 0.5, None)
+    assert text[1] == messages("analyst", row.state, answers, 0.5)[1]
+    assert text[0] == {
+        "role": "system",
+        "content": "You are the analyst agent of a trading team. Answer with your decision.",
+    }
+    assert asking("analyst").__qualname__ == "asking('analyst')"
+    # The share held to two decimals, as training draws it: a share after costs reads the same.
+    assert TRADER(row.state, 0.9966978011010003, answers) == messages("trader", row.state, answers, 1.0)
+    assert TRADER(row.state, -0.001, answers) == messages("trader", row.state, answers, 0.0)
+    assert TRADER(row.state, None, answers) == messages("trader", row.state, answers, None)
 
 
 def test_a_batch_s_loss_is_the_one_the_docstring_writes():
@@ -266,7 +287,7 @@ def test_the_candidate_is_written_as_safetensors_and_answers_the_same_when_loade
     trader = slot(**SETTINGS)
     again = llm.load(run["base"], candidate, trader.params, seed=99)
     rows = run["parts"][0][2]
-    decide = llm.decider(again, trader, default_prompt)
+    decide = llm.decider(again, trader, TRADER)
     answers = decide([(r.state, r.position) for r in rows])
     assert answers == [d.answer for d in run["round1"].candidate["single"].decisions]
     # Its health is that of these weights on the validation slice, each moment asked with its own share.
@@ -295,7 +316,7 @@ def test_answers_that_share_a_first_token_are_refused(tmp_path):
     base = tiny_llm.base(tmp_path / "base", ["long flat short"], seed=0)
     model = llm.load(base, None, slot(**SETTINGS).params)
     assert len(set(model.first_tokens(["long", "flat", "short"]))) == 3
-    with pytest.raises(TrainingError, match="'long' and 'long now' start with the same token"):
+    with pytest.raises(TrainingError, match="'long' and 'long now' begin with the same token"):
         model.first_tokens(["long", "long now"])
 
 

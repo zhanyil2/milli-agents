@@ -1,8 +1,10 @@
 """PPO and SAC for a policy slot (sizing, execution), through Stable-Baselines3, step by step on
 the replayed market (`milli_rl.env.ReplayEnv`).
 
-The policy sees numbers: the moves of the last `bars_shown` closes, from one close to the next,
-in percent (zeros before the first bar), and the share of the worth held. It answers the share
+The policy sees numbers: `milli_rl.features.vector`, the agent runtime's own (RL-5's), so that
+a policy runs on exactly what it learned on: the moves of the last `bars_shown` closes, from one
+close to the next (zeros before the first bar), and the share of the worth held, orders still
+waiting counted (`scoring.kept_share`). It answers the share
 to hold, from -1 to 1. Its reward is the slot's step rewards (`pnl_net`, `drawdown_penalty`,
 `turnover_penalty`), in percent of the starting cash, so that their size suits the libraries'
 defaults; the scores of a round are in shares, as everywhere else.
@@ -27,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..features import size as size_of
+from ..features import vector
 from ..scoring import Stretch, kept_share, sequential, step_rewards
 from . import TrainingError, need, pick_device
 
@@ -37,18 +41,8 @@ ENTROPY = "sac.log_ent_coef"  # SAC's learned entropy coefficient, beside the ne
 
 
 def width(slot: Any) -> int:
-    """How many numbers the policy sees: a move between each two of the bars shown, and the share held."""
-    return max(slot.env.bars_shown - 1, 1) + 1
-
-
-def features(state: Any, position: float | None, size: int) -> list[float]:
-    """What the policy sees of a state and the share held, `size` numbers."""
-    closes = [float(bar["close"]) for bar in state.get("bars", ())]
-    moves = [100.0 * (b / a - 1.0) for a, b in zip(closes, closes[1:], strict=False)]
-    room = size - 1
-    moves = ([0.0] * room + moves)[-room:]
-    held = 0.0 if position is None else max(-10.0, min(10.0, float(position)))
-    return moves + [held]
+    """How many numbers the policy sees (`milli_rl.features.size`)."""
+    return size_of(slot.env.bars_shown)
 
 
 @dataclass
@@ -129,7 +123,7 @@ def market_env(slot: Any, stretches: Sequence[Stretch], earlier: Sequence[Stretc
         def _seen(self, observation):
             account, state = observation["account"], observation["state"]
             position = None if account["position"] is None else kept_share(account, state)  # as `sequential` shows it
-            return np.asarray(features(state, position, size), np.float32)
+            return np.asarray(vector(state, position, slot.env.bars_shown), np.float32)
 
         def reset(self, *, seed=None, options=None):
             super().reset(seed=seed)
@@ -224,7 +218,8 @@ def decider(policy: Policy):
     def decide(cases):
         if not cases:
             return []
-        seen = np.asarray([features(state, position, policy.size) for state, position in cases], np.float32)
+        bars = policy.slot.env.bars_shown
+        seen = np.asarray([vector(state, position, bars) for state, position in cases], np.float32)
         actions, _ = policy.model.predict(seen, deterministic=True)
         return [max(-1.0, min(1.0, float(a))) for a in np.asarray(actions).reshape(-1)]
 

@@ -10,7 +10,9 @@ recorded: in the spike it reached 60% to 100% once the model had turned determin
 
 An answer means what its whole text means (`rewards.meaning_of`): `long`, `flat`, `short` and
 the other common words, in any case and with spaces around. Anything else means nothing, so
-only `invalid_answer` judges it.
+only `invalid_answer` judges it. This is stricter than `milli_rl.prompts.parse`, which reads the
+answer a text begins with ("long, then flat" is long there): a runtime that reads text by
+`parse` trades some answers that training and scoring count as meaning nothing.
 
 The states of the round are drawn as the all-answers update draws them (a share from earlier
 rounds, the rest by weight), one prompt a state, `prompts_per_step` a step.
@@ -28,12 +30,11 @@ from pathlib import Path
 from typing import Any
 
 from ..episodes import Episode
-from ..prompts import PromptOf, default_prompt
 from ..rewards import Judged, meaning_of, total
 from ..scoring import mean, single, walk
 from . import TrainingError, need
 from .all_answers import CHECKS, draw
-from .llm import Llm, decider, generate
+from .llm import TRADER, Llm, PromptOf, decider, generate
 
 
 @dataclass
@@ -81,7 +82,7 @@ def train(
     earlier: Sequence[Episode] = (),
     weights: Sequence[float] | None = None,
     seed: int = 0,
-    prompt_of: PromptOf = default_prompt,
+    prompt_of: PromptOf = TRADER,
 ) -> Trained:
     """Train `llm`'s adapter by GRPO on `rows` (and a share of `earlier`), and leave it at the
     checkpoint whose greedy answers do best on `validation`, the parent's own weights (step 0)

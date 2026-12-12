@@ -15,8 +15,9 @@ from milli_agents.config import Env, Ppo, Reward, Sac
 from milli_agents.journal import utc
 from milli_agents.market import Market
 from milli_agents.sources import Bar
+from milli_rl.features import vector
 from milli_rl.scoring import Stretch
-from milli_rl.trainers.policy import features, width
+from milli_rl.trainers.policy import width
 
 pytestmark = pytest.mark.portability
 
@@ -49,17 +50,15 @@ def sac(**params) -> Sac:
     return Sac(algo="sac", reward=[Reward(fn="pnl_net")], env=ENV, params=settings)
 
 
-def test_what_a_policy_sees_matches_a_hand_worked_case():
-    # At 12:00 the last three closes of BTC are A's 100, B's 110 and C's 105: moves of +10%
-    # and -4.545...%; the share held comes last.
+def test_a_policy_sees_the_agent_runtime_s_numbers():
+    # milli_rl.features.vector (RL-5's): at 12:00 the last three closes of BTC are A's 100, B's
+    # 110 and C's 105, moves of +10% and -4.545...%, and the share held comes last.
     state = hand().view(t("12:00")).state("BTC", bars=3)
-    assert features(state, 0.5, 3) == pytest.approx([10.0, (105 / 110 - 1) * 100, 0.5], abs=1e-12)
-    # Fewer bars than it sees: zeros first. A share past 10 is cut to 10; none held is 0.
-    early = hand().view(t("10:00")).state("BTC", bars=3)
-    assert features(early, None, 3) == [0.0, 0.0, 0.0] and features(early, 12.0, 3)[-1] == 10.0
+    assert vector(state, 0.5, 3) == pytest.approx([0.1, 105 / 110 - 1, 0.5], abs=1e-12)
     one_move = hand().view(t("11:00")).state("BTC", bars=3)  # A and B: one move, the latest last
-    assert features(one_move, 0.0, 3) == pytest.approx([0.0, 10.0, 0.0], abs=1e-12)
-    assert width(ppo()) == 3 and width(Ppo(algo="ppo", reward=[Reward(fn="pnl_net")], env=Env(bars_shown=1))) == 2
+    assert vector(one_move, 0.0, 3) == pytest.approx([0.0, 0.1, 0.0], abs=1e-12)
+    # As many numbers as features.size gives for the bars shown.
+    assert width(ppo()) == 3 and width(Ppo(algo="ppo", reward=[Reward(fn="pnl_net")], env=Env(bars_shown=1))) == 1
 
 
 def test_an_episode_of_training_replays_an_earlier_round_s_stretch_by_the_replay_share():

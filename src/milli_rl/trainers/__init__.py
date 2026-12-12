@@ -42,7 +42,6 @@ from milli_agents.journal import stamp
 from milli_agents.market import MarketError
 
 from ..episodes import Episode
-from ..prompts import PromptOf, default_prompt
 from ..scoring import Scores, Stretch, paired, sequential, single, trades
 
 ROUND_FORMAT = "milli-agents round, version 1"
@@ -189,7 +188,8 @@ def run_round(
     weights: Sequence[float] | None = None,
     seed: int = 0,
     accounts: int = 20,
-    prompt_of: PromptOf = default_prompt,
+    agent: str = "trader",
+    prompt_of: Any = None,
     device: str | None = None,
 ) -> Round:
     """One round of `slot`: the parent is scored, a candidate is trained from it and written
@@ -201,7 +201,8 @@ def run_round(
     and `earlier` are episodes. For a policy slot, `parent` is an earlier candidate folder or
     None for a new policy, and `train` and `earlier` are stretches and `validation` a stretch.
     Both are scored on `scoring_rows` (single states) and, for a slot that trades, by a
-    sequential replay of `scoring` cut into `accounts` paper accounts."""
+    sequential replay of `scoring` cut into `accounts` paper accounts. A language-model slot is
+    asked as the agent runtime asks `agent`'s slot (`llm.asking`), unless `prompt_of` is given."""
     out = Path(out)
     if out.exists() and any(out.iterdir()):
         raise TrainingError(f"{out} is not empty: a round writes into a folder of its own")
@@ -215,6 +216,7 @@ def run_round(
     if slot.algo in LLM_ALGOS:
         from . import llm
 
+        prompt_of = prompt_of or llm.asking(agent)
         model = llm.load(base, parent, slot.params, device=device, seed=seed)
         decide = llm.decider(model, slot, prompt_of)
         trainer = importlib.import_module(f".{slot.algo}", __name__)
@@ -248,7 +250,8 @@ def run_round(
         "parent": _parent_of(parent),
         "candidate": {"path": "candidate", "digest": digest_of_folder(candidate)},
         "seed": seed,
-        "prompt": getattr(prompt_of, "__qualname__", repr(prompt_of)),
+        "agent": agent,
+        "prompt": None if prompt_of is None else getattr(prompt_of, "__qualname__", repr(prompt_of)),
         "training": trained.record,
         "scores": {"parent": _as_data(before), "candidate": _as_data(after)},
         "differences": {
