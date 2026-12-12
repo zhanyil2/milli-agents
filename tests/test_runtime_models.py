@@ -432,6 +432,27 @@ def test_a_folder_of_weights_answers_by_the_first_token_of_each_answer(tmp_path)
     assert load_model("sentiment", tmp_path, "trader").version == model.version
 
 
+def test_a_folder_of_weights_is_shown_the_chat_and_where_its_answer_begins(tmp_path):
+    import transformers
+
+    folder = _tiny(tmp_path / "shown")
+    model = load_model("shown", tmp_path, "trader")
+    seen, real = [], model.model
+
+    def recording(**given):
+        seen.append(given["input_ids"][0].tolist())
+        return real(**given)
+
+    model.model = recording
+    asked = ask("13:00", position=0.25, others={"sentiment": "positive"})
+    model.answer(asked)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(folder)
+    said = messages("trader", asked.state, LFS, 0.25, {"sentiment": "positive"})
+    text = tokenizer.apply_chat_template(said, tokenize=False, add_generation_prompt=True)
+    assert text.endswith("answer:\nassistant:")
+    assert seen == [tokenizer(text, add_special_tokens=False)["input_ids"]]
+
+
 def test_equal_scores_give_the_first_answer_listed(tmp_path):
     folder = _tiny(tmp_path / "even")
     import torch
