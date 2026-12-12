@@ -1,7 +1,8 @@
 """A team of agents that decides together at each moment.
 
-At a moment, for each asset whose price is known, the agents decide one after another: each
-after the agents it listens to, and is shown their answers. Each is shown the state known then
+At a moment, for each asset whose price is known and fresh (its latest bar is less than two
+bars old), the agents decide one after another: each after the agents it listens to, and is
+shown their answers. Each is shown the state known then
 (its env's `bars_shown` and `items_shown`) and nothing later. The trader is also shown the share
 of the worth it holds, and its answer sets the position: an answer's meaning is the share to
 hold (`keep`, or an answer with no meaning, holds what is held), and a policy gives the share.
@@ -109,7 +110,9 @@ class Team:
             raise RunError(problems)
         traders = [member for member in self.members if member.role == "trader"]
         self.trader: Member | None = traders[0] if traders else None
-        self.env = self.trader.env if self.trader is not None else Env()  # its step, costs and cash
+        # The team's step, costs and cash: the trader's, or with no trader the first agent's, as
+        # the configuration's check takes them.
+        self.env = self.trader.env if self.trader is not None else env_of(config, next(iter(config.agents)))
 
     @property
     def names(self) -> list[str]:
@@ -124,6 +127,8 @@ class Team:
             priced = view.price(asset)
             if priced is None:
                 continue  # nothing is known of it yet
+            if priced.start is not None and at - priced.at >= 2 * (priced.at - priced.start):
+                continue  # its data has stopped: no bar has come for two bars' time
             said: dict[str, tuple[Any, Any]] = {}
             for member in self.members:
                 if member.assets is not None and asset not in member.assets:
@@ -145,6 +150,8 @@ class Team:
                 )
                 answer = member.model.answer(ask)
                 meant = self._meant(member, answer)
+                if member.answers is None and not member.writes:
+                    answer = meant  # a share as a plain number, whatever kind the model gave
                 seen: dict[str, Any] = {"bars": len(state["bars"]), "items": [item["id"] for item in state["items"]]}
                 if heard:
                     seen["others"] = {name: said[name][0] for name in heard}

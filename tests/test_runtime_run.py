@@ -208,14 +208,21 @@ def test_a_backtest_trades_as_worked_by_hand(tmp_path):
     )
 
 
-def test_two_assets_each_hold_an_equal_part_of_the_worth(tmp_path):
+def test_each_asset_is_traded_as_the_environment_trades_one_and_shown_its_share_of_the_whole_worth(tmp_path):
     env = {"fees_bps": 0, "slippage_bps": 0, "cash": 1000, "horizon": "1h", "bars_shown": 2}
     config = loads(tmp_path, {"trader": trader(env=env)})
-    sources = {"hand": Hand(bars("BTC") + bars("ETH"))}
+    rising = {"10:00": 100.0, "11:00": 110.0, "12:00": 121.0, "13:00": 133.1}
+    sources = {"hand": Hand(bars("BTC", closes=rising) + bars("ETH", closes=rising))}
     journal = Journal()
-    backtest(config, tmp_path, journal, t("11:00"), t("12:00"), sources=sources)
-    fills = sorted(o.value["quantity"] for o in journal.outcomes(kind="fill"))
-    assert fills == pytest.approx([500 / 110, 500 / 110])
+    backtest(config, tmp_path, journal, t("11:00"), t("13:00"), sources=sources)
+    fills = sorted(journal.outcomes(kind="fill"), key=lambda o: (o.at, o.value["quantity"]))
+    # long in each at 11:00: the whole worth, sized at 110, filled at 121: the worth twice over
+    assert [o.value["quantity"] for o in fills[:2]] == pytest.approx([1000 / 110, 1000 / 110])
+    at_12 = [d for d in journal.decisions() if d.at == t("12:00")]
+    worth = 1000 - 2 * (1000 / 110) * 121 + 2 * (1000 / 110) * 121  # bought at 121, valued at 121
+    assert [d.position for d in at_12] == pytest.approx([(1000 / 110) * 121 / worth] * 2)  # 1.1 each
+    # long again: back to the whole worth in each, a small sale, as the environment would make
+    assert [o.value["quantity"] for o in fills[2:]] == pytest.approx([worth / 121 - 1000 / 110] * 2)
 
 
 def test_keep_and_an_answer_that_is_none_of_the_answers_trade_nothing(tmp_path):
@@ -242,8 +249,9 @@ def test_the_runtime_trades_as_the_environment_a_slot_learns_in(tmp_path):
     whole = Market.pull(open_sources(config, tmp_path))
     replayed = ReplayEnv(whole, "BTC-USD", start, end, config.agents["trader"].env)
     observation, _ = replayed.reset()
-    rule, done, worth = Rule("momentum"), False, None
+    rule, done, worth, shown = Rule("momentum"), False, None, []
     while not done:
+        shown.append(observation["account"]["position"])
         asked = Ask("trader", observation["state"], tuple(LFS), {}, observation["account"]["position"])
         observation, _, terminated, truncated, info = replayed.step(meaning_of(rule.answer(asked), {}))
         done, worth = terminated or truncated, info["equity"]
@@ -253,6 +261,7 @@ def test_the_runtime_trades_as_the_environment_a_slot_learns_in(tmp_path):
     assert len(by_env) > 20
     assert by_run == by_env
     assert ran.worth == worth
+    assert [d.position for d in journal.decisions()] == shown  # the position, as the environment shows it
 
 
 # ------------------------------------------------------------------ paper held to the backtest
@@ -298,8 +307,10 @@ def test_paper_waits_for_each_moment_and_starts_a_journal_of_its_own(tmp_path):
     clock, journal = Watched(t("09:40")), Journal()
     paper(config, tmp_path, journal, t("10:00"), t("13:00"), clock=clock, sources=hand())
     assert clock.waited == [t("10:00"), t("11:00"), t("12:00"), t("13:00")]
-    with pytest.raises(MarketError, match="holds decisions already: a paper run starts a journal of its own"):
+    with pytest.raises(MarketError, match="holds decisions already: a run starts a journal of its own"):
         paper(config, tmp_path, journal, t("10:00"), t("13:00"), clock=ReplayClock(t("10:00")), sources=hand())
+    with pytest.raises(MarketError, match="holds decisions already: a run starts a journal of its own"):
+        backtest(config, tmp_path, journal, t("10:00"), t("13:00"), sources=hand())
 
 
 def test_the_wall_clock_waits_until_a_little_after_the_moment():
@@ -320,12 +331,14 @@ def test_the_wall_clock_waits_until_a_little_after_the_moment():
 
 
 class _Recorder:
+    """Remembers what it is asked, and answers as rule:momentum would, so the trader trades."""
+
     def __init__(self, seen):
         self.seen, self.version = seen, "recorder"
 
     def answer(self, ask):
         self.seen.append(ask)
-        return "flat"
+        return Rule("momentum").answer(ask) if ask.answers == tuple(LFS) else ask.answers[0]
 
 
 def test_no_agent_is_shown_anything_from_after_the_moment_it_decides(tmp_path):
@@ -357,9 +370,10 @@ def test_changing_what_comes_later_changes_nothing_before(tmp_path):
 
     plain = run({"10:00": 100.0, "11:00": 110.0, "12:00": 105.0, "13:00": 120.0, "14:00": 90.0})
     later = run({"10:00": 100.0, "11:00": 110.0, "12:00": 105.0, "13:00": 999.0, "14:00": 1.0})
+    assert {ask.position for ask in plain} != {0.0}  # it trades, so what it holds is shown too
     for one, other in zip(plain, later, strict=True):
         if one.state["at"] <= f"{turn:%Y-%m-%dT%H:%M:%SZ}":
-            assert one.state == other.state
+            assert (one.state, one.position) == (other.state, other.position)
     assert plain[-1].state != later[-1].state  # and the change is seen once it is known
 
 
@@ -388,3 +402,131 @@ def test_loading_takes_the_agent_s_settings(tmp_path):
         ("rule:momentum", "trader", {"bars": 6, "code": None, "most_calls": 9, "most_tokens": 64}),
         ("anthropic:claude-haiku-5-5", "news", {"bars": 24, "code": None, "most_calls": 500, "most_tokens": 64}),
     ]
+
+
+# ------------------------------------------------------------------ after the review
+
+
+def test_an_asset_whose_data_starts_later_is_traded_the_same_on_paper_and_in_a_backtest(tmp_path):
+    env = {"fees_bps": 0, "slippage_bps": 0, "cash": 1000, "horizon": "1h", "bars_shown": 2}
+    config = loads(tmp_path, {"trader": trader(env=env)})
+    late = {"13:00": 50.0, "14:00": 55.0}
+    sources = {"hand": Hand(bars("BTC") + bars("ETH", closes=late))}
+    tested, papered = Journal(), Journal()
+    by_test = backtest(config, tmp_path, tested, t("10:00"), t("14:00"), sources=sources)
+    by_paper = paper(config, tmp_path, papered, t("10:00"), t("14:00"), clock=ReplayClock(t("10:00")), sources=sources)
+    assert _decided(papered) == _decided(tested)
+    fills = [(o.name, o.value) for o in papered.outcomes(kind="fill")]
+    assert fills == [(o.name, o.value) for o in tested.outcomes(kind="fill")] and by_paper.worth == by_test.worth
+    first = sorted(tested.outcomes(kind="fill"), key=lambda o: o.at)[0]
+    assert first.value["quantity"] == pytest.approx(1000 / 110)  # ETH, known only later, takes nothing from BTC
+
+
+def test_an_asset_whose_data_has_stopped_is_no_longer_decided_on(tmp_path):
+    config = loads(tmp_path, {"trader": trader()})
+    stops = {"10:00": 50.0, "11:00": 55.0}  # its last bar became known at 11:00
+    journal = Journal()
+    backtest(
+        config,
+        tmp_path,
+        journal,
+        t("10:00"),
+        t("14:00"),
+        sources={"hand": Hand(bars("BTC") + bars("ETH", closes=stops))},
+    )
+    eth = [d.at for d in journal.decisions() if d.asset == "ETH"]
+    assert eth == [t("10:00"), t("11:00"), t("12:00")]  # one bar late is waited for; two are not
+
+
+def test_a_run_stops_once_the_account_is_worth_nothing(tmp_path):
+    config = loads(tmp_path, {"trader": {**trader(), "model": "rule:flat"}})
+    team = Team(config, tmp_path)
+    team.members[0].model = type("Short", (), {"version": "t", "answer": lambda self, ask: "short"})()
+    env = config.agents["trader"].env
+    assert env is None  # the default costs and cash
+    soars = {"10:00": 100.0, "11:00": 90.0, "12:00": 400.0, "13:00": 410.0, "14:00": 420.0}
+    journal = Journal()
+    ran = backtest(
+        config, tmp_path, journal, t("10:00"), t("14:00"), team=team, sources={"hand": Hand(bars(closes=soars))}
+    )
+    assert ran.stopped.startswith("the account was worth -") and ran.stopped.endswith(
+        "at 2026-03-02T12:00:00Z: nothing more is traded"
+    )
+    assert [d.at for d in journal.decisions()] == [t("10:00"), t("11:00")] and ran.moments == 2
+
+
+def test_with_a_source_delay_a_backtest_keeps_only_the_fills_known_by_its_end_as_paper_does(tmp_path):
+    from milli_agents.sources import Bar
+
+    late = [
+        Bar("BTC", at + timedelta(minutes=5), close, start=at - timedelta(hours=1))
+        for at, close in (
+            (t(c), x)
+            for c, x in {"10:00": 100.0, "11:00": 110.0, "12:00": 105.0, "13:00": 120.0, "14:00": 90.0}.items()
+        )
+    ]
+    config = loads(tmp_path, {"trader": trader(env={"horizon": "1h"})})
+    tested, papered = Journal(), Journal()
+    sources = {"hand": Hand(late)}
+    by_test = backtest(config, tmp_path, tested, t("11:00"), t("14:00"), sources=sources)
+    by_paper = paper(config, tmp_path, papered, t("11:00"), t("14:00"), clock=ReplayClock(t("11:00")), sources=sources)
+    assert _decided(papered) == _decided(tested)
+    fills = [(o.name, o.at, o.value) for o in tested.outcomes(kind="fill")]
+    assert fills == [(o.name, o.at, o.value) for o in papered.outcomes(kind="fill")]
+    assert all(at <= t("14:00") for _, at, _ in fills) and by_test.orders > by_test.filled
+    assert by_paper.worth == by_test.worth
+
+
+def test_a_run_that_may_ask_an_outside_llm_past_its_most_calls_is_refused_before_any_call(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-0123456789abcdef")
+    posted = []
+    news = {"model": "anthropic:claude-haiku-5-5", "answers": ["quiet", "alert"], "most_calls": 3}
+    config = loads(tmp_path, {"news": news, "trader": trader()})
+    team = Team(config, tmp_path, post=lambda *a: posted.append(a))
+    with pytest.raises(RunError) as caught:
+        backtest(config, tmp_path, Journal(), t("10:00"), t("14:00"), team=team, sources=hand())
+    assert caught.value.problems == [
+        "agents.news.most_calls: news may be asked up to 4 times in this run, once a moment about each asset, "
+        "more than its most_calls, 3: raise it, or run a shorter stretch"
+    ]
+    assert posted == []
+
+
+def test_paper_skips_a_moment_its_clock_is_already_a_step_past(tmp_path):
+    config = loads(tmp_path, {"trader": trader(env={"horizon": "1h"})})
+
+    class Slept(ReplayClock):
+        def wait_until(self, moment):
+            super().wait_until(moment + timedelta(hours=2) if moment == t("11:00") else moment)
+
+    told: list[str] = []
+    ran = paper(
+        config, tmp_path, Journal(), t("10:00"), t("14:00"), clock=Slept(t("10:00")), sources=hand(), told=told.append
+    )
+    assert ran.skipped == 2 and ran.moments == 2  # 11:00, found at 13:00, and 12:00 then
+    assert told[1] == "2026-03-02T11:00:00Z: skipped, as the clock was at 2026-03-02T13:00:00Z already"
+
+
+def test_states_show_every_bar_the_agents_ask_for_whatever_the_bar(tmp_path):
+    from milli_agents.runtime.run import history_of
+
+    daily = {"adapter": "synthetic", "seed": 3, "bar": "1d", "bars": 60, "assets": {"BTC-USD": 95000.0}}
+    config = loads(tmp_path, {"trader": trader(env={"step": "1d", "horizon": "2d"})}, data=daily)
+    team = Team(config, tmp_path)
+    assert history_of(config, team) == 26 * 86_400
+    asks: list[Ask] = []
+    team = Team(config, tmp_path, load=lambda *a, **k: _Recorder(asks))
+    backtest(config, tmp_path, Journal(), BEGINS + timedelta(days=30), BEGINS + timedelta(days=32), team=team)
+    assert [len(ask.state["bars"]) for ask in asks] == [24, 24]
+
+
+def test_a_share_of_another_kind_of_number_is_kept_as_a_plain_number(tmp_path):
+    numpy = pytest.importorskip("numpy")
+    config = loads(tmp_path, {"trader": trader()})
+    team = Team(config, tmp_path)
+    team.members[0].answers = None
+    team.members[0].model = type("Np", (), {"version": "t", "answer": lambda self, ask: numpy.float32(0.5)})()
+    journal = Journal()
+    backtest(config, tmp_path, journal, t("11:00"), t("13:00"), team=team, sources=hand())
+    answers = [d.answer for d in journal.decisions()]
+    assert answers == [0.5, 0.5] and all(type(a) is float for a in answers)

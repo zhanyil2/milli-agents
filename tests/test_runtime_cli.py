@@ -42,7 +42,7 @@ def test_the_two_agent_sample_runs_a_backtest(sample, tmp_path, capsys):
     said = lines(out)
     assert out.startswith("Backtest from 2026-01-06T00:00:00Z to 2026-01-13T00:00:00Z, every 1h.")
     assert said["moments"] == "168"
-    assert said["decisions"] == str(168 * 2 * 2)  # two agents, two assets
+    assert said["decisions"] == str(168 * 2)  # two agents, one asset
     orders, filled = re.fullmatch(r"(\d+), filled (\d+)", said["orders"]).groups()
     assert int(orders) > 10 and filled == orders
     with Journal(kept, create=False) as journal:
@@ -66,7 +66,7 @@ def test_the_two_agent_sample_runs_a_paper_day_as_the_backtest_of_that_day(sampl
     assert main([*args, "--journal", str(tmp_path / "test.db")]) == 0
     tested = lines(capsys.readouterr().out)
     assert papered["moments"] == tested["moments"] == "24"
-    assert papered["decisions"] == tested["decisions"] == "96"
+    assert papered["decisions"] == tested["decisions"] == "48"
     assert papered["orders"] == tested["orders"] and papered["worth"] == tested["worth"]
     with Journal(tmp_path / "paper.db", create=False) as one, Journal(tmp_path / "test.db", create=False) as other:
         assert one.decisions() == other.decisions()
@@ -77,7 +77,7 @@ def test_a_paper_run_needs_a_journal_of_its_own(sample, tmp_path, capsys):
     assert main(["paper", str(sample), *DAY, "--journal", kept]) == 0
     capsys.readouterr()
     assert main(["paper", str(sample), *DAY, "--journal", kept]) == 2
-    assert "holds decisions already: a paper run starts a journal of its own" in capsys.readouterr().err
+    assert "holds decisions already: a run starts a journal of its own" in capsys.readouterr().err
 
 
 def test_a_team_that_cannot_run_says_why_and_runs_nothing(sample, capsys):

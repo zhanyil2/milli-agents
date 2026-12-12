@@ -233,6 +233,9 @@ def _journal(args: argparse.Namespace) -> int:
     return 0
 
 
+HISTORY = "how much data before the start is pulled; left out: what the agents' bars_shown take"
+
+
 def _duration(text: str) -> str:
     try:
         seconds(text)
@@ -248,6 +251,10 @@ def _ran(args: argparse.Namespace, ran, how: str) -> None:
     print(f"  orders: {ran.orders}, filled {ran.filled}")
     print(f"  worth: {ran.worth:,.2f} from {ran.cash:,.2f} ({ran.worth / ran.cash - 1:+.2%})")
     print(f"  outcomes: {ran.outcomes}, waiting for later data {ran.waiting}")
+    if ran.skipped:
+        print(f"  skipped: {ran.skipped} moments the clock was already past")
+    if ran.stopped:
+        print(f"  stopped: {ran.stopped}")
     print(f"  journal: {args.journal if args.journal is not None else 'none kept (--journal FILE keeps one)'}")
     print(f"  digest: {ran.digest}")
 
@@ -268,7 +275,7 @@ def _backtest(args: argparse.Namespace) -> int:
         start = start if start is not None else min(known)
         end = end if end is not None else max(known) - timedelta(seconds=longest)
     with Journal(args.journal) as journal:
-        ran = backtest(config, folder, journal, start, end, team=team)
+        ran = backtest(config, folder, journal, start, end, team=team, history=args.history)
     _ran(args, ran, "Backtest from")
     return 0
 
@@ -288,7 +295,7 @@ def _paper(args: argparse.Namespace) -> int:
     told = None if args.as_of is not None else (lambda line: print(f"  {line}", flush=True))
     with Journal(args.journal) as journal:
         try:
-            ran = paper(config, folder, journal, start, end, clock=clock, team=team, told=told)
+            ran = paper(config, folder, journal, start, end, clock=clock, team=team, told=told, history=args.history)
         except KeyboardInterrupt:
             print(f"Stopped. {journal.counts()['decisions']} decisions are in the journal.", file=sys.stderr)
             return 130
@@ -342,7 +349,8 @@ def main(argv: list[str] | None = None) -> int:
     tested.add_argument("config", type=Path)
     tested.add_argument("--start", type=_moment, metavar="TIME", help="left out: where the data starts")
     tested.add_argument("--end", type=_moment, metavar="TIME", help="left out: where the data ends, less the horizon")
-    tested.add_argument("--journal", type=Path, metavar="FILE", help="the journal to write; left out: none is kept")
+    tested.add_argument("--journal", type=Path, metavar="FILE", help="a new journal to write; left out: none is kept")
+    tested.add_argument("--history", type=_duration, metavar="TIME", help=HISTORY)
     tested.set_defaults(run=_backtest)
     papered = commands.add_parser("paper", help="run a configuration's agents on paper as time passes")
     papered.add_argument("config", type=Path)
@@ -356,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         "--for", dest="for_", type=_duration, default="1d", metavar="TIME", help="how long; 1d left out"
     )
     papered.add_argument("--journal", type=Path, metavar="FILE", help="a new journal to write; left out: none is kept")
+    papered.add_argument("--history", type=_duration, metavar="TIME", help=HISTORY)
     papered.set_defaults(run=_paper)
 
     args = parser.parse_args(argv)

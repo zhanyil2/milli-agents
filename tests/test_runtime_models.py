@@ -507,3 +507,118 @@ def test_weights_without_a_chat_template_are_refused(tmp_path):
     _tiny(tmp_path / "plain", template=None)
     with pytest.raises(ModelError, match="plain has no chat template"):
         load_model("plain", tmp_path, "trader")
+
+
+# ------------------------------------------------------------------ after the review
+
+
+@pytest.mark.parametrize("bad", [KEY + "\nabc", KEY + " ", " " + KEY, KEY[:5] + "\x7f" + KEY[5:], KEY + "é"])
+def test_a_key_a_request_cannot_carry_is_refused_and_never_shown(tmp_path, monkeypatch, bad):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", bad)
+    with pytest.raises(ModelError) as caught:
+        load_model("anthropic:claude-haiku-5-5", tmp_path, "trader", post=Post("long"))
+    said = str(caught.value)
+    assert said.startswith("the environment variable ANTHROPIC_API_KEY holds a line end, a space, a control character")
+    assert KEY[:12] not in said
+
+
+def test_a_header_a_request_cannot_carry_is_said_without_its_value():
+    from milli_agents.runtime.models import Unanswered
+
+    with pytest.raises(Unanswered) as caught:
+        post_json("https://127.0.0.1:9/v1/messages", {"x-api-key": KEY + "\nabc"}, b"{}")
+    assert "cannot be asked" in str(caught.value) and KEY not in str(caught.value)
+
+
+def test_an_answer_that_is_not_http_is_unanswered_not_a_crash():
+    import socket
+
+    from milli_agents.runtime.models import Unanswered
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def garbage():
+        connection, _ = listener.accept()
+        with connection:
+            connection.recv(65536)
+            connection.sendall(b"garbage\r\n\r\n")
+
+    threading.Thread(target=garbage, daemon=True).start()
+    try:
+        with pytest.raises(Unanswered, match=r"broke off its answer \(BadStatusLine\)"):
+            post_json(f"http://127.0.0.1:{listener.getsockname()[1]}/v1/messages", {}, b"{}")
+    finally:
+        listener.close()
+
+
+def test_own_code_is_loaded_as_an_import_would_load_it(tmp_path):
+    (tmp_path / "mine.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\nclass Policy:\n    share: float\n"
+        "    def act(self, observation) -> float:\n        return self.share\n\n"
+        "def load(artifact):\n    return Policy(0.25)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "a.bin").write_bytes(b"x")
+    assert load_model("a.bin", tmp_path, "sizing", code="mine.py").answer(ask(answers=None)) == 0.25
+    (tmp_path / "mine").write_text("not python", encoding="utf-8")
+    with pytest.raises(ModelError, match="mine cannot be loaded as Python code: name a .py file"):
+        load_model("a.bin", tmp_path, "sizing", code="mine")
+
+
+def test_an_onnx_version_covers_the_weights_it_keeps_apart_and_not_its_name(tmp_path):
+    onnx = pytest.importorskip("onnx")
+    versions = []
+    for n, weight in enumerate((1.0, -1.0)):
+        folder = tmp_path / f"p{n}"
+        folder.mkdir()
+        _onnx(folder / "policy.onnx", [[0.0], [weight], [0.0]], [0.0])
+        model = onnx.load(str(folder / "policy.onnx"))
+        for tensor in model.graph.initializer:  # only tensors kept as raw bytes are moved to a file apart
+            tensor.CopyFrom(onnx.numpy_helper.from_array(onnx.numpy_helper.to_array(tensor), tensor.name))
+        onnx.save_model(
+            model,
+            str(folder / "policy.onnx"),
+            save_as_external_data=True,
+            location="policy.onnx.data",
+            size_threshold=0,
+        )
+        assert (folder / "policy.onnx.data").is_file()
+        versions.append(load_model(f"p{n}/policy.onnx", tmp_path, "trader", bars=3).version)
+    assert versions[0] != versions[1]  # the same .onnx bytes, other weights beside it
+    (tmp_path / "p0" / "policy.onnx").rename(tmp_path / "p0" / "renamed.onnx")
+    assert load_model("p0/renamed.onnx", tmp_path, "trader", bars=3).version == versions[0]
+    (tmp_path / "p0" / "journal.sqlite").write_bytes(b"a file it does not name")
+    assert load_model("p0/renamed.onnx", tmp_path, "trader", bars=3).version == versions[0]
+
+
+def test_hidden_files_beside_weights_are_not_part_of_their_version(tmp_path):
+    _tiny(tmp_path / "w")
+    before = load_model("w", tmp_path, "trader").version
+    (tmp_path / "w" / ".DS_Store").write_bytes(b"finder")
+    (tmp_path / "w" / ".cache" / "huggingface").mkdir(parents=True)
+    (tmp_path / "w" / ".cache" / "huggingface" / "download.lock").write_text("x")
+    assert load_model("w", tmp_path, "trader").version == before
+
+
+def test_an_adapter_s_relative_base_is_read_beside_the_adapter_only(tmp_path, monkeypatch):
+    peft = pytest.importorskip("peft")
+    import transformers
+
+    base = _tiny(tmp_path / "base")
+    lora = peft.get_peft_model(
+        transformers.AutoModelForCausalLM.from_pretrained(base), peft.LoraConfig(r=2, target_modules=["q_proj"])
+    )
+    lora.save_pretrained(tmp_path / "adapter")
+    written = json.loads((tmp_path / "adapter" / "adapter_config.json").read_text())
+    written["base_model_name_or_path"] = "base"  # there is a base under this name where the run starts
+    (tmp_path / "adapter" / "adapter_config.json").write_text(json.dumps(written))
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ModelError, match="adapter is an adapter on 'base', which is not a folder"):
+        load_model("adapter", tmp_path, "trader")
+    written["base_model_name_or_path"] = "../base"  # and beside the adapter, it is read
+    (tmp_path / "adapter" / "adapter_config.json").write_text(json.dumps(written))
+    assert load_model("adapter", tmp_path, "trader").version.startswith("weights:sha256:")
