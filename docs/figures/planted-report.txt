@@ -1,0 +1,26 @@
+2002 decisions, mean reward -0.00394.
+Losing slices (mean below 0, and below the rest's by the z given):
+  volatility = volatile: 1029 decisions, mean -0.0077128, z -6.24
+  regime = down, volatile: 786 decisions, mean -0.00876231, z -5.47
+  trend = down: 1025 decisions, mean -0.00675033, z -4.54
+Every slice:
+  trend = down: 1025 decisions, mean -0.00675033, z -4.54
+  trend = up: 977 decisions, mean -0.000991604, z 4.54
+  volatility = calm: 963 decisions, mean 3.65513e-05, z 6.2
+  volatility = volatile: 1029 decisions, mean -0.0077128, z -6.24
+  regime = down, calm: 239 decisions, mean -0.000133543, z 3.16
+  regime = down, volatile: 786 decisions, mean -0.00876231, z -5.47
+  regime = up, calm: 724 decisions, mean 9.27011e-05, z 5.86
+  regime = up, volatile: 243 decisions, mean -0.00431807, z -0.174
+  asset = BTC: 2002 decisions, mean -0.00394, z -
+  hour = 00-05h: 498 decisions, mean -0.00453421, z -0.532
+  hour = 06-11h: 498 decisions, mean -0.00358897, z 0.31
+  hour = 12-17h: 504 decisions, mean -0.00530394, z -1.22
+  hour = 18-23h: 502 decisions, mean -0.0023294, z 1.44
+  weekday = Friday: 288 decisions, mean -0.00259875, z 0.863
+  weekday = Monday: 276 decisions, mean -0.00275538, z 0.717
+  weekday = Saturday: 288 decisions, mean -0.00331269, z 0.419
+  weekday = Sunday: 286 decisions, mean -0.00433803, z -0.261
+  weekday = Thursday: 288 decisions, mean -0.00734695, z -2.09
+  weekday = Tuesday: 288 decisions, mean -0.00510773, z -0.738
+  weekday = Wednesday: 288 decisions, mean -0.00207392, z 1.15

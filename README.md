@@ -1,8 +1,65 @@
-# milli-agents
+<h1 align="center">milli-agents</h1>
 
-A framework for multi-agent trading systems whose models learn by reinforcement learning in rounds, with [Milli](https://milli.training) as the default training backend. It runs on macOS, Windows and Linux.
+<p align="center">
+  <b>Multi-agent trading systems whose models learn by reinforcement learning, in rounds.</b><br>
+  Training is to run on <a href="https://milli.training">Milli</a> by default. The package runs on macOS, Windows and Linux.
+</p>
 
-**Status: step RL-3 of the plan.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, and a command line for the first parts. Nothing trades for real and nothing trains yet. The repository is private and not published; no licence has been chosen.
+<p align="center">
+  <img alt="Python 3.11 to 3.13: CI runs 3.11 and 3.13 on Linux, 3.12 on macOS and Windows" src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab">
+  <img alt="Runs on macOS, Windows and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-555555">
+  <img alt="Depends on pydantic and PyYAML only" src="https://img.shields.io/badge/depends%20on-pydantic%20%C2%B7%20PyYAML-555555">
+  <img alt="Built: steps RL-1 to RL-4 of the plan" src="https://img.shields.io/badge/built-RL--1%20to%20RL--4-2ea44f">
+</p>
+
+> [!NOTE]
+> **Status: steps RL-1 to RL-4 of the plan are built.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, and a command line for the first parts. Nothing trades for real and nothing trains yet. The repository is private and not published; no licence has been chosen.
+
+## How it fits together
+
+```mermaid
+flowchart TB
+    subgraph KNOW["Know only what was known"]
+        direction LR
+        D["Data sources<br/>files · APIs · exchanges"] --> M["Replayed market<br/>each record from when<br/>it became known"]
+    end
+    subgraph ACT["Act and record"]
+        direction LR
+        A["Agents decide<br/>backtest · paper"] --> J["Journal<br/>decisions and what<br/>became known after"]
+    end
+    subgraph JUDGE["Judge"]
+        direction LR
+        R["Rewards<br/>nine, chosen by config"] --> P["Pattern report<br/>where the policy loses"]
+    end
+    subgraph LEARN["Learn in rounds"]
+        direction LR
+        T["Trainer<br/>losing slices<br/>sampled more"] --> G["Gate<br/>compare · paper ·<br/>release"]
+    end
+    KNOW --> ACT --> JUDGE --> LEARN
+    classDef built fill:#257de0,stroke:#1b64be,color:#ffffff
+    classDef planned fill:#6e7781,stroke:#57606a,color:#ffffff,stroke-dasharray:5 4
+    class D,M,J,R,P built
+    class A,T,G planned
+    style KNOW fill:#8b949e14,stroke:#8b949e
+    style ACT fill:#8b949e14,stroke:#8b949e
+    style JUDGE fill:#8b949e14,stroke:#8b949e
+    style LEARN fill:#8b949e14,stroke:#8b949e
+```
+
+One round, top to bottom. Here **blue** is built and **grey, dashed** is planned (agents in RL-5, the trainers in RL-6, the gate in RL-7). Once rounds are built, each will start from the best model so far and practise most where the last one lost.
+
+| Step | What it adds | |
+|---|---|---|
+| RL-1 | The package, the configuration schema with its defaults, the command line, CI on three systems | ✅ built |
+| RL-2 | The decision journal and its outcome joiners | ✅ built |
+| RL-2a | Data adapters, each stating the terms it relies on | ✅ built |
+| RL-3 | The replayed market, the paper broker, the environment and one-decision episodes | ✅ built |
+| RL-4 | The reward library and the pattern report | ✅ built |
+| RL-5 | The agent runtime: roles, model slots, backtest and paper | can start |
+| RL-6 | The trainers: the all-answers update, GRPO, PPO and SAC | can start |
+| RL-7 | The round controller and its gate | planned |
+
+**Contents:** [Install](#install) · [Commands](#commands) · [The configuration](#the-configuration) · [Data](#data) · [The replayed market](#the-replayed-market) · [Rewards](#rewards) · [The pattern report](#the-pattern-report) · [The journal](#the-journal) · [Development](#development)
 
 ## Install
 
@@ -31,6 +88,15 @@ milli-agents.yaml is not valid (2 problems):
   optimize.slots.trader.params.lora_rank: unknown setting: did you mean 'lora_r'?
 ```
 
+```mermaid
+flowchart LR
+    F["milli-agents.yaml"] --> W["1 · How it is written<br/>broken YAML, a name<br/>given twice"] --> S["2 · Each setting<br/>on its own"] --> X["3 · Rules across<br/>settings"] --> V["Valid"]
+    classDef step fill:#257de01f,stroke:#257de0
+    classDef done fill:#2ea44f,stroke:#22863a,color:#ffffff
+    class F,W,S,X step
+    class V done
+```
+
 The check works in three steps and reports everything a step finds: how the file is written (a name given twice, broken YAML), then each setting on its own, then the rules that hold across settings. So a file with a misspelt setting and a missing budget is refused twice, once for each.
 
 `show` prints the characters of your text as they are when it prints to a screen that can show them. Sent to a file or a pipe (`show a.yaml > b.yaml`), it writes plain ASCII with every other character as an escape, because what a redirected console does to other characters differs between systems and shells. Either form loads to the same configuration.
@@ -46,13 +112,40 @@ One YAML file. `milli-agents init` writes a commented sample, and `milli-agents 
 | `agents` | Each agent by name, with the `model` its weights come from. An agent with no model needs a slot that trains it. |
 | `optimize` | Leave it out and nothing learns. Otherwise: the `target`, the `rounds`, the `budget`, the `slots` and the `release` rule. |
 
-How the file is read, where it differs from what some YAML readers do:
+The `optimize` part of the sample, which `milli-agents init` writes:
+
+```yaml
+optimize:
+  target: milli                      # milli | local | docker | aws | azure | gcp
+  rounds: {max: 12, then_every: 7d, stop_after_no_gain: 2}
+  budget: {per_round_usd: 15, total_usd: 120}   # needed when a target costs money
+  slots:
+    sentiment:
+      answers: [negative, neutral, positive]    # a fixed set of answers: trained by all_answers
+      reward: [{fn: outcome_match, horizon: 4h}]
+    trader:
+      algo: all_answers              # grpo for a slot that writes text
+      answers: [long, flat, short]
+      reward: [{fn: pnl_net, weight: 1.0}, {fn: drawdown_penalty, weight: 0.5}]
+      env: {fees_bps: 5, slippage_bps: 2, horizon: 24h}
+      params: {lora_r: 16, learning_rate: 1.0e-4}
+    sizing:
+      algo: custom                   # your own RL code: local, docker or your own cloud, not Milli
+      code: "./my_rl/policy.py"
+      target: local
+  release: {paper_days: 14}
+```
+
+<details>
+<summary><b>How the file is read</b>, where it differs from what some YAML readers do</summary>
 
 - Only `true` and `false` are true and false. `yes`, `no`, `on` and `off` are text, so they can be answers or names.
 - A number is decimal: `0120` is the whole number 120, not octal, and `1:00` is not a number. `1e6` and `1_000_000` are numbers.
 - Nothing is read as a date.
 - Text that reads as a number, or as true or false, needs quotes where text is expected: `answers: ["1", "0", "-1"]`.
 - The file is UTF-8. UTF-16 with a byte-order mark, which Windows PowerShell writes with `>`, is read too.
+
+</details>
 
 A slot under `optimize.slots` names an agent and says how its model learns:
 
@@ -102,12 +195,19 @@ Each adapter states whose data it reads and the terms it relies on, and `data` p
 | `okx` | OKX's, under [its terms](https://www.okx.com/help/okx-api-agreement) as read on 2026-12-11 | OKX's API Agreement (last updated 28 July 2026) covers market data from its public addresses, with or without an account, and says that using the API is agreeing to it. Its section 9.4 allows the data for your own personal, non-commercial trading and account management only, and does not name research or backtesting. It bars passing the data on or publishing it without OKX's written consent, and bars using it to train, fine-tune or evaluate a machine-learning model or AI system that is meant to be sold or made available to others. Collecting more than your own trading reasonably needs wants a data licence from OKX. OKX restricts its services in some places, Canada, Hong Kong, India, Japan and parts of the United States among them. Whether your use is allowed is for you to check. |
 | `bybit` | Bybit's, under [its terms](https://www.bybit.com/en/legal/service-specific-terms/API-Terms) as read on 2026-12-11 | Bybit's API Terms (last updated 16 January 2026) apply to anyone who uses its API. They are written around an account and its key, and neither name market data from the public addresses nor set it apart. They license the API for developing, testing and supporting what you do with it for your own account. They bar repackaging or reselling the data it gives, using the API to monitor or benchmark it or its data, and exploiting the API commercially, and name neither research, backtesting nor the training of models. Bybit's Platform Terms (in effect 24 November 2026) bar commercial use of the platform and automated collection of its contents, without saying whether that covers this API, and say Bybit serves no one in the United States, mainland China, Hong Kong, Singapore, Canada, Australia, France and some other places. Its guide says the API refuses requests from the United States and mainland China. Whether your use is allowed is for you to check, with Bybit where it is not clear. |
 
+<details>
+<summary><b>Each adapter's settings</b>: <code>synthetic</code>, <code>file</code>, <code>api</code> and the exchanges by name</summary>
+
 - **`synthetic`** makes up prices from `seed`, by whole-number arithmetic and SHA-256 only, so one seed gives the same bars, to the bit, on every system. `notes` adds made-up news notes, each saying which way a price will lean: something for an agent to learn from in a test. After the share `right` of the notes the price is pushed the way the note said, by `move_bps` spread over `lasts`, and after the rest it is pushed the other way. Each bar's own chance move, of up to `swing_bps`, comes on top, so where the push is small beside the swing, the price ends the way the note said less often than `right`.
 - **`file`** reads a `.csv` file with a line of column names, or a `.jsonl` file of records. `columns` says which of the file's names is which (`columns: {time: Date, close: Close}`), `header` names the columns of a file that has no such line, and `separator` is for a file that uses `;` or a tab. `holds: items` reads news items in place of bars.
 - **`api`** asks the address you give, with the parameters under `params` and the stretch of time under the names that `window` gives, and reads the JSON it answers: `records` says where the list is (`data.rows`), and `fields` names the values of records that are lists. Where the API gives only so many bars at once, `window.most` says how many, and a longer stretch is asked in parts short enough to hold no more than that many bars, `window.pause` seconds apart (0.25 unless you say; `pause` is for a source with `most`). One pull makes at most 2000 requests, and a longer stretch is refused. Each request is asked one unit of the API's time wider at each end than the part it is for (a second, or a millisecond where the time is written in milliseconds), so that no bar is lost whether the API gives what falls on the very moments it is asked from and to, or leaves it out. Two requests that follow each other overlap by that much, and a bar that both give counts once. Nothing is asked past the moment of asking: a stretch that ends later is asked up to now, and one that starts later is not asked at all. If `most` is more than the API gives, bars are missing from every part and nothing shows it, so take the number from the API's documentation. The key is read from the environment variable that `key_env` names and is never written in a file or a message. It is sent only to the address given: a redirect is not followed.
 - **An exchange by name** (`binance`, `bybit`, `coinbase`, `kraken`, `okx`) reads one spot market's candles from that exchange's public market-data address: `symbol` is the market as the exchange writes it (`BTCUSDT` at Binance and Bybit, `BTC-USD` at Coinbase, `XBTUSD` at Kraken, `BTC-USDT` at OKX), `bar` is one of the lengths the exchange has, `asset` is what your system calls it (left out, the symbol), and `delay` is as below. No key is asked for and none is sent. The terms in the table are the exchange's as they were read on the day given. They change, an exchange does not serve every country, and whether your use is allowed is for you to check before you pull. A long stretch is asked in parts: of 1000 bars at Binance and Bybit, 300 at Coinbase, and 100 at OKX, whose guide gives two numbers and this is the smaller. Kraken gives its last 720 closed bars and the one that is forming, and nothing older: a stretch that starts before them is refused, and is not handed over with a gap. An answer of exactly 720 bars is taken for a full one as well, so a stretch that starts before the first bar of a market that young is refused too. OKX's bars of six hours and longer are the ones it opens by UTC. A candle that does not open where candles of the length asked for open is refused, since the exchange may be giving another length, and so is an answer in another form than the exchange's guide gives: nothing is read by guessing.
 
-**Your own exchange, or any other API.** A named exchange is the `api` adapter with its settings filled in, and you can write the same by hand for an exchange that is not in the table. This is `binance` written out:
+</details>
+
+### Your own exchange, or any other API
+
+A named exchange is the `api` adapter with its settings filled in, and you can write the same by hand for an exchange that is not in the table. This is `binance` written out:
 
 ```yaml
 data:
@@ -125,7 +225,9 @@ data:
 
 Written by hand, the terms the source relies on are the `api` adapter's: that you have the right to use what the address answers. Add `key_env`, with `auth` and `key_name`, where the API wants a key.
 
-**When a bar became known.** A file or an API says when each bar *was*; when it *became known* has to be said. So `time_is` is required: `close` when a row's time is the bar's close, `open` when it is its open, with `bar` for its length (a bar that opened at 09:00 with `bar: 1h` is known at 10:00, and never at 09:00). `delay` adds what the feed took to publish. A row named by its day alone (`2026-01-05`) is a daily bar named by its open: say `time_is: open` and `bar: 1d`, and the bar is known when the day is over. With `time_is: close` such a row is refused, since the close would count as known when its day began, and so is a news item dated by its day alone. Times are written with a zone, or the source says one (`zone: "+00:00"`), or they are counted since 1970 (`times: seconds`, `milliseconds`, `microseconds`). A bar that has not closed by the time an API is asked is not handed over, whatever the API sends. Closed is closed by this machine's clock and, where the answer says when it was made, closed two seconds before that: an answer is dated in whole seconds (its `Date`, less its `Age` when it is a copy from a cache; at Bybit, the time the answer names), and a candle takes a moment to settle. So a pull made within two seconds of a close does not hand that bar over yet, and a later pull does. An answer that says it was made before a bar it holds had opened is refused: one of the two is wrong. Kraken and OKX mark what is still forming, and their bars are left out by that mark as well; a mark in another form than their guides give is refused. Binance, Bybit and Coinbase mark nothing, so an answer of theirs that does not say when it was made is refused. An `api` source written by hand is read by this machine's clock alone where its answers carry no date. A clock that runs behind holds back the newest bars without a word; one that runs ahead is caught only where the answer is dated or marked.
+### When a bar became known
+
+A file or an API says when each bar *was*; when it *became known* has to be said. So `time_is` is required: `close` when a row's time is the bar's close, `open` when it is its open, with `bar` for its length (a bar that opened at 09:00 with `bar: 1h` is known at 10:00, and never at 09:00). `delay` adds what the feed took to publish. A row named by its day alone (`2026-01-05`) is a daily bar named by its open: say `time_is: open` and `bar: 1d`, and the bar is known when the day is over. With `time_is: close` such a row is refused, since the close would count as known when its day began, and so is a news item dated by its day alone. Times are written with a zone, or the source says one (`zone: "+00:00"`), or they are counted since 1970 (`times: seconds`, `milliseconds`, `microseconds`). A bar that has not closed by the time an API is asked is not handed over, whatever the API sends. Closed is closed by this machine's clock and, where the answer says when it was made, closed two seconds before that: an answer is dated in whole seconds (its `Date`, less its `Age` when it is a copy from a cache; at Bybit, the time the answer names), and a candle takes a moment to settle. So a pull made within two seconds of a close does not hand that bar over yet, and a later pull does. An answer that says it was made before a bar it holds had opened is refused: one of the two is wrong. Kraken and OKX mark what is still forming, and their bars are left out by that mark as well; a mark in another form than their guides give is refused. Binance, Bybit and Coinbase mark nothing, so an answer of theirs that does not say when it was made is refused. An `api` source written by hand is read by this machine's clock alone where its answers carry no date. A clock that runs behind holds back the newest bars without a word; one that runs ahead is caught only where the answer is dated or marked.
 
 A row that cannot be read is refused with its file, its line and the file's own name for the column. Two rows for one bar that do not agree are refused; the same row twice counts once. Not read in this step: Parquet and Excel files, time zones by name (`Europe/Paris`), numbers with a decimal comma, an API that hands on a cursor from one answer to the next, and a signed request.
 
@@ -160,6 +262,13 @@ The settings are a slot's `env`: `fees_bps` (5), `slippage_bps` (2), `horizon` (
 
 A reward judges one decision from what came after it. The same functions judge an episode in a training job, every answer to an episode at once (the all-answers update) and a decision in the journal, so all three give the same numbers. A slot names its rewards with a weight each, and its reward is their weighted sum, added in the order written.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/decision-timeline-dark.svg">
+  <img alt="A decision at 10:00 sees only A's close, 100. Its order fills at B's close at 11:00. Over two hours the position is valued at C's close at 12:00: long −5.3%, flat 0%, short +4.7%, after fees of 10 bps and slippage of 20 bps. Over one hour the horizon ends as the order fills, so pnl_net, drawdown_penalty and risk_adjusted leave the decision out." src="docs/figures/decision-timeline-light.svg" width="100%">
+</picture>
+
+<sub>The hand-worked market of the tests: each bar is known only at its close (the dot). The numbers come from the reward library itself.</sub>
+
 ```python
 from milli_agents.journal import Journal
 from milli_rl.rewards import every_answer, score_journal
@@ -170,7 +279,16 @@ every_answer(episodes.rows[0].as_data(), slot.answers, slot.reward, slot.env, sl
 scored, skipped = score_journal(journal, market, slot.reward, slot.env, slot.means, agent="trader")
 ```
 
-What an answer means is a number from -1 to 1, or `keep`: for trading, the share of the worth to hold after the decision, and `keep` holds what was held before; for sentiment, its sign is the direction expected; for news tracking, anything but 0 is an alert, and `keep` is none. These words have a meaning, in any case: `long`, `up`, `bullish`, `positive`, `yes`, `alert`, `event` are 1; `flat`, `neutral`, `none`, `no`, `quiet` are 0; `short`, `down`, `bearish`, `negative` are -1; `hold` and `keep` are `keep`. `buy` and `sell` say nothing of how much, so a slot that answers them gives them a meaning. An answer that has no meaning is invalid: `invalid_answer` gives it -1 and every other reward 0. A decision in the journal is judged with its `position` as the share of the worth held before it (none is 0); after a rise it may be past 1, and past 10 it is refused as more likely a number of units.
+What an answer means is a number from -1 to 1, or `keep`: for trading, the share of the worth to hold after the decision, and `keep` holds what was held before; for sentiment, its sign is the direction expected; for news tracking, anything but 0 is an alert, and `keep` is none. These words have a meaning, in any case:
+
+| Meaning | Words |
+|---|---|
+| 1 | `long` `up` `bullish` `positive` `yes` `alert` `event` |
+| 0 | `flat` `neutral` `none` `no` `quiet` |
+| -1 | `short` `down` `bearish` `negative` |
+| `keep` | `hold` `keep` |
+
+`buy` and `sell` say nothing of how much, so a slot that answers them gives them a meaning. An answer that has no meaning is invalid: `invalid_answer` gives it -1 and every other reward 0. A decision in the journal is judged with its `position` as the share of the worth held before it (none is 0); after a rise it may be past 1, and past 10 it is refused as more likely a number of units.
 
 | Reward | What it is | Its settings |
 |---|---|---|
@@ -200,6 +318,20 @@ made.weights()
 
 The regime is read from what was known at the decision and nothing later: the trend is the move over the last `lookback` bars (24), up, down or flat, and the volatility, the root of their mean squared move, is calm or volatile by whether it is at most the median of the volatilities of the report's earlier decisions on the asset; the first `history` decisions on an asset (10) have none. Decisions whose rewards run at the same time share prices, so `overlap` (how many run at once: the horizon over the step, such as 24 for a horizon of 24h and a step of 1h) widens the standard errors by its square root. Even so, a slice of overlapping decisions is a pointer to where to look, not a proof. A test plants a regime where a policy loses in a made-up market, scores a journal of its decisions over two hours (an `overlap` of 2) and requires the report to find it, and the same market without the plant to list no slice at all.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/planted-market-dark.svg">
+  <img alt="Hourly prices of the planted market over twelve weeks, on a log scale, falling from 100 to about 1.5. Calm and volatile two-day blocks alternate, and the volatile ones, shaded, drift down." src="docs/figures/planted-market-light.svg" width="100%">
+</picture>
+
+<sub>The planted market: calm and volatile two-day blocks in turn, the volatile ones drifting down.</sub>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/planted-report-dark.svg">
+  <img alt="The report's slices as bars of z against the rest. Listed as losing: volatility = volatile (z −6.24), regime = down, volatile (z −5.47) and trend = down (z −4.54). No calm slice, time of day or weekday is listed." src="docs/figures/planted-report-light.svg" width="100%">
+</picture>
+
+<sub>What the report makes of a trader who stays long all the way: the volatile blocks are found first, and no calm slice, time of day or weekday is listed. The same report as text: <a href="docs/figures/planted-report.txt">planted-report.txt</a>.</sub>
+
 ## The journal
 
 The journal is the record that learning starts from: what each agent decided, and what became known afterwards. One journal is one sequence of decisions, such as a paper account or one backtest. It is one SQLite file.
@@ -207,6 +339,13 @@ The journal is the record that learning starts from: what each agent decided, an
 A **decision** has a time, an agent, an answer, and optionally the asset it is about, the model version that answered, the position held before it and what the agent was shown. Its id is made from the agent, the asset and the time, so a broker can carry it out with an order and bring it back with the fills.
 
 An **outcome** is something that became known later about a decision. There are four kinds, each added by its own joiner:
+
+```mermaid
+flowchart TB
+    D["A decision<br/>time · agent · answer"] --> R["return<br/>from prices"] & F["fill<br/>from a broker"] & L["label<br/>from labels"] & E["event<br/>from items or moves"]
+    classDef box fill:#257de01f,stroke:#257de0
+    class D,R,F,L,E box
+```
 
 | Kind | What it is | Joined from |
 |---|---|---|
@@ -269,6 +408,8 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ruff check . && ruff format --check .
 ```
+
+The README's figures are drawn from the code and the tests' own markets by `python docs/figures/make_figures.py`, and a test fails when a file differs from what it draws.
 
 CI runs the full suite on Linux for every pull request, and the tests marked `portability` on macOS and Windows. Today every test has the mark. CI installs the package as a wheel, not in place, so a file missing from the package fails there.
 
