@@ -43,8 +43,7 @@ from milli_agents.market import Market, MarketError, count_of, moment_of
 
 from .env import ReplayEnv
 from .episodes import Episode
-from .prompts import held
-from .rewards import Judged, meaning_of, total
+from .rewards import KEEP, Judged, meaning_of, total
 
 Decide = Callable[[list[tuple[Mapping[str, Any], float | None]]], list[Any]]
 TRADING_REWARDS = (*STEP_REWARDS, "risk_adjusted")  # the rewards of a slot whose answers are positions
@@ -189,6 +188,13 @@ def spread(answers: Sequence[Any]) -> dict[str, Any]:
     shares = {name: counts[name] / len(answers) for name in sorted(counts)}
     entropy = 0.0 - add([p * math.log2(p) for p in shares.values()])
     return {"answers": shares, "entropy_bits": entropy}
+
+
+def held(meaning: float | str | None, position: float) -> float | None:
+    """The share an answer's meaning holds: `keep` holds `position`. None for no meaning."""
+    if meaning is None:
+        return None
+    return position if meaning == KEEP else float(meaning)
 
 
 def meaning(answer: Any, slot: Any) -> float | str | None:

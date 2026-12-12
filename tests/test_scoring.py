@@ -18,6 +18,7 @@ from milli_rl.rewards import every_answer
 from milli_rl.scoring import (
     Stretch,
     accounts_of,
+    held,
     paired,
     sequential,
     single,
@@ -257,6 +258,11 @@ def test_a_paper_account_is_scored_by_the_slot_s_step_rewards():
     assert trades(trader(Reward(fn="risk_adjusted")))  # its answers are positions: it has accounts
     policy = Ppo(algo="ppo", reward=[Reward(fn="turnover_penalty", weight=3.0)])
     assert step_rewards(policy) == [Reward(fn="turnover_penalty", weight=3.0)] and trades(policy)
+
+
+def test_what_a_meaning_holds():
+    assert held("keep", 0.25) == 0.25 and held(-1.0, 0.25) == -1.0 and held(None, 0.25) is None
+    assert held(0, 0.25) == 0.0 and isinstance(held(0, 0.25), float)
 
 
 def test_a_paired_comparison_resamples_the_units():
