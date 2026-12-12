@@ -805,6 +805,13 @@ def test_the_first_states_of_data_at_hand_show_what_the_whole_data_shows(tmp_pat
     assert len(shown["SPY"]["bars"]) == 24 and len(shown["BTC"]["items"]) == 10  # Friday's bars, items of days ago
 
 
+def test_files_and_made_up_data_are_at_hand_and_apis_and_exchanges_are_asked_for_a_stretch():
+    from milli_agents.sources import ADAPTERS
+
+    assert sorted(name for name, source in ADAPTERS.items() if source.at_hand) == ["file", "synthetic"]
+    assert {"api", "binance", "bybit", "coinbase", "kraken", "okx"} <= set(ADAPTERS)
+
+
 def test_data_at_hand_is_pulled_whole_whatever_its_bar(tmp_path):
     from milli_agents.sources import Bar
 
@@ -837,6 +844,10 @@ def test_the_run_says_how_many_times_the_worth_the_trader_can_hold(tmp_path):
     tested = backtest(config, tmp_path, Journal(), t("10:00"), t("12:00"), sources=late)
     papered = paper(config, tmp_path, Journal(), t("10:00"), t("12:00"), clock=ReplayClock(t("10:00")), sources=late)
     assert tested.assets == papered.assets == 1  # ETH, known only after the end, was never decided on
+    both = {"hand": Hand(bars("BTC") + bars("ETH"))}
+    one = loads(tmp_path, {"sentiment": SENTIMENT, "trader": {**TRADER, "assets": ["BTC"]}})
+    ran = backtest(one, tmp_path, Journal(), t("10:00"), t("12:00"), sources=both)
+    assert ran.assets == 1  # the sentiment agent decides on ETH too, but the trader does not
     halves = loads(tmp_path, {"trader": {**trader(), "model": "x", "means": {"long": 0.25, "short": -0.5}}})
     team = Team(halves, tmp_path, load=lambda *a, **k: Rule("flat"))
     assert team.most_held == 0.5
