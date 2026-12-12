@@ -383,19 +383,27 @@ WORDS = ["[UNK]", "[PAD]", "long", "flat", "short", "answer:", "negative", "neut
 TEMPLATE = "{% for m in messages %}{{ m['content'] }}\n{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"
 
 
-def _tiny(folder: Path, template: str | None = TEMPLATE) -> Path:
+def _tiny(folder: Path, template: str | None = TEMPLATE, start: bool = False) -> Path:
+    """A tiny model and its word tokenizer; with `start`, one that starts every text with <s>."""
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
-    from tokenizers import Tokenizer, models, pre_tokenizers
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
-    words = Tokenizer(models.WordLevel({w: n for n, w in enumerate(WORDS)}, unk_token="[UNK]"))
+    vocab = WORDS + (["<s>"] if start else [])
+    words = Tokenizer(models.WordLevel({w: n for n, w in enumerate(vocab)}, unk_token="[UNK]"))
     words.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=words, unk_token="[UNK]", pad_token="[PAD]")
+    if start:
+        words.post_processor = processors.TemplateProcessing(
+            single="<s> $A", pair="<s> $A <s> $B", special_tokens=[("<s>", len(WORDS))]
+        )
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=words, unk_token="[UNK]", pad_token="[PAD]", **({"bos_token": "<s>"} if start else {})
+    )
     if template is not None:
         tokenizer.chat_template = template
     torch.manual_seed(0)
     config = transformers.LlamaConfig(
-        vocab_size=len(WORDS),
+        vocab_size=len(vocab),
         hidden_size=16,
         intermediate_size=32,
         num_hidden_layers=1,
@@ -535,6 +543,43 @@ def test_weights_without_a_chat_template_are_shown_the_messages_as_their_trainer
     text = render(tokenizer, messages("trader", asked.state, LFS, 0.25))
     assert text.endswith("answer:\n") and "\n\nasset: BTC" in text
     assert seen == [tokenizer(text, add_special_tokens=False)["input_ids"]]
+
+
+def test_weights_whose_tokenizer_adds_a_start_token_read_it_once_when_choosing_and_when_writing(tmp_path):
+    folder = _tiny(tmp_path / "started", template=None, start=True)  # skips without the extras
+    import transformers
+
+    from milli_rl.prompts import render
+
+    tokenizer = transformers.AutoTokenizer.from_pretrained(folder)
+    first = tokenizer.bos_token_id
+    assert tokenizer("x")["input_ids"][0] == first  # it starts every text with it
+    seen = []
+
+    def recorded(model):
+        real = model.model
+
+        class Recording:
+            def __call__(self, **given):
+                seen.append(given["input_ids"][0].tolist())
+                return real(**given)
+
+            def generate(self, **given):
+                seen.append(given["input_ids"][0].tolist())
+                return real.generate(**given)
+
+        model.model = Recording()
+        return model
+
+    chooser, writer = load_model("started", tmp_path, "trader"), load_model("started", tmp_path, "news", most_tokens=2)
+    recorded(chooser).answer(ask("13:00", position=0.25))
+    recorded(writer).answer(ask("13:00", answers=None, agent="news"))
+    state = ask("13:00").state
+    for said, ids in zip([messages("trader", state, LFS, 0.25), messages("news", state, [])], seen, strict=True):
+        text = render(tokenizer, said)
+        assert text.startswith("<s>")
+        assert ids == tokenizer(text, add_special_tokens=False)["input_ids"]
+        assert ids.count(first) == 1
 
 
 # ------------------------------------------------------------------ after the review
