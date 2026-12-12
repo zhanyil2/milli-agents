@@ -18,6 +18,11 @@
 ## How it fits together
 
 ```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 260
+---
 flowchart TB
     subgraph KNOW["① Know only what was known"]
         direction LR
@@ -97,6 +102,11 @@ milli-agents.yaml is not valid (2 problems):
 ```
 
 ```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 260
+---
 flowchart LR
     F(["📄 milli-agents.yaml"]) --> W("① How it is written<br/>broken YAML, a name<br/>given twice") --> S("② Each setting<br/>on its own") --> X("③ Rules across<br/>settings") --> V(["✓ Valid"])
     classDef step fill:#0969da14,stroke:#0969da,stroke-width:1.5px,rx:10,ry:10
@@ -352,6 +362,11 @@ A **decision** has a time, an agent, an answer, and optionally the asset it is a
 An **outcome** is something that became known later about a decision. There are four kinds, each added by its own joiner:
 
 ```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 260
+---
 flowchart TB
     D("🗳️ A decision<br/>time · agent · answer") --> R("📈 return<br/>from prices") & F("🧾 fill<br/>from a broker") & L("🏷️ label<br/>from labels") & E("📰 event<br/>from items or moves")
     classDef dec fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
