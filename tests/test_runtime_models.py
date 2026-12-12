@@ -412,8 +412,8 @@ def test_an_onnx_policy_whose_version_is_given_twice_or_whose_metadata_is_not_te
 def test_the_readme_s_way_to_add_the_version_keeps_the_file_s_other_metadata(tmp_path):
     import re
 
-    import onnx
-
+    onnx = pytest.importorskip("onnx")  # skips without the extras
+    pytest.importorskip("onnxruntime")
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     (code,) = re.findall(r"`(m = onnx\.load\(path\);[^`]*)`", readme)
     path = _with_metadata(_onnx(tmp_path / "own.onnx", [[0.0], [10.0], [0.0]], [0.0]), [(b"author", b"me")])
