@@ -102,14 +102,29 @@ class PaperBroker:
                 raise MarketError("the quantity of an order is too large: what it costs cannot be worked out")
         ident = f"paper-{len(self.orders) + 1}"
         decision = ident if decision is None else decision
-        fill = None
-        if bar is not None:
-            price = bar.close * (1 + slip) if quantity > 0 else bar.close * (1 - slip)
-            fee = abs(quantity) * price * rate
-            fill = Fill(ident, decision, bar.at, quantity, price, fee)
-        placed = Order(ident, at, asset, quantity, decision, fill)
+        placed = Order(ident, at, asset, quantity, decision, None)
+        placed = replace(placed, fill=self._filled(placed, bar))
         self.orders.append(placed)
         return placed
+
+    def update(self, market: Market) -> None:
+        """Trade on `market` from now on: the same market as before with what became known since.
+        An order whose bar was not known yet when it was placed (on paper, the bar after the
+        decision has not closed then) fills now if that bar is known, as it would have filled
+        had the bar been known at once."""
+        self.market = market
+        for n, placed in enumerate(self.orders):
+            if placed.fill is None:
+                self.orders[n] = replace(placed, fill=self._filled(placed, market.fill(placed.asset, placed.at)))
+
+    def _filled(self, placed: Order, bar) -> Fill | None:
+        """The fill of `placed` at `bar`'s close, with slippage against it and the fee; None without a bar."""
+        if bar is None:
+            return None
+        slip, rate = self.costs.slippage_bps / 10_000, self.costs.fees_bps / 10_000
+        price = bar.close * (1 + slip) if placed.quantity > 0 else bar.close * (1 - slip)
+        fee = abs(placed.quantity) * price * rate
+        return Fill(placed.id, placed.decision, bar.at, placed.quantity, price, fee)
 
     def account(self, at: Any) -> Account:
         """The account as it was known at `at`."""

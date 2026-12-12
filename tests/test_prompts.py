@@ -71,6 +71,11 @@ def test_two_answers_are_joined_by_or_and_a_position_of_zero_is_shown():
     assert "position: 0.0 of the account's worth" in user
 
 
+def test_an_agent_that_writes_text_is_asked_for_a_few_sentences():
+    system = messages("news", market().view(t("10:00")).state("BTC"), [])[0]["content"]
+    assert system == "You are the news agent of a trading team. Answer in a few sentences."
+
+
 @pytest.mark.parametrize(
     ("text", "read"),
     [

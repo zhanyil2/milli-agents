@@ -24,6 +24,9 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+# What agents' models need at run time; rules and an outside LLM need neither.
+run-onnx = ["onnxruntime>=1.18", "numpy>=1.26"]
+run-llm = ["torch>=2.3", "transformers>=4.45", "peft>=0.12", "safetensors>=0.4"]
 
 [project.scripts]
 milli-agents = "milli_agents.cli:main"

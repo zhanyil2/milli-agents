@@ -1,0 +1,479 @@
+"""The models behind agents: rules, an outside LLM, an ONNX file, a folder of weights, own code.
+
+No test here leaves the machine. The outside LLM is given a stand-in for its request, and the
+request itself is tested against a server that this file starts on 127.0.0.1. The ONNX and
+weights tests build a tiny model in the test, and are skipped where the extras are not installed.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from hand_market import market, t
+
+from milli_agents.runtime.models import Ask, ModelError, load_model, post_json
+from milli_rl.prompts import messages
+
+pytestmark = pytest.mark.portability
+
+LFS = ("long", "flat", "short")
+SENTIMENT = ("negative", "neutral", "positive")
+KEY = "sk-test-0123456789abcdef"
+
+
+def ask(clock="13:00", bars=3, answers=LFS, others=None, meant=None, position=None, agent="trader", means=None):
+    return Ask(
+        agent=agent,
+        state=market().view(t(clock)).state("BTC", bars=bars, items=5),
+        answers=answers,
+        means=means or {},
+        position=position,
+        others=others or {},
+        others_meant=meant or {},
+    )
+
+
+def rule(name: str, tmp_path: Path):
+    return load_model(f"rule:{name}", tmp_path, "trader")
+
+
+# ------------------------------------------------------------------ rules
+
+
+def test_flat_answers_what_means_zero_or_holds_nothing(tmp_path):
+    flat = rule("flat", tmp_path)
+    assert flat.answer(ask()) == "flat"
+    assert flat.answer(ask(answers=("quiet", "alert"))) == "quiet"
+    assert flat.answer(ask(answers=None)) == 0.0
+    assert flat.version == "rule:flat"
+
+
+@pytest.mark.parametrize(
+    ("clock", "bars", "said"),
+    [
+        ("13:00", 3, "long"),  # 110 to 120
+        ("12:00", 2, "short"),  # 110 to 105
+        ("10:00", 3, "flat"),  # one bar: no move known
+        ("09:00", 3, "flat"),  # no bar at all
+    ],
+)
+def test_momentum_follows_the_move_over_the_bars_shown(tmp_path, clock, bars, said):
+    assert rule("momentum", tmp_path).answer(ask(clock, bars)) == said
+
+
+def test_momentum_as_a_policy_gives_the_share_and_an_unchanged_price_is_flat(tmp_path):
+    from milli_agents.market import Market
+    from milli_agents.sources import Bar
+
+    still = Market([Bar("BTC", t("10:00"), 100.0, start=t("09:00")), Bar("BTC", t("11:00"), 100.0, start=t("10:00"))])
+    asked = Ask("trader", still.view(t("11:00")).state("BTC"), None, {}, None, {}, {})
+    assert rule("momentum", tmp_path).answer(asked) == 0.0
+    assert rule("momentum", tmp_path).answer(ask(answers=None)) == 1.0
+
+
+def test_headline_reads_the_latest_item_about_the_asset(tmp_path):
+    headline = rule("headline", tmp_path)
+    assert headline.answer(ask("11:00", answers=SENTIMENT)) == "positive"  # "BTC up"
+    assert headline.answer(ask("10:00", answers=SENTIMENT)) == "neutral"  # no item yet
+    # "Markets quiet" (about no asset) and "ETH down" (another) come later and change nothing
+    assert headline.answer(ask("12:30", answers=SENTIMENT)) == "positive"
+
+
+def test_headline_takes_the_agent_s_own_words_as_well(tmp_path):
+    from milli_agents.market import Market
+    from milli_agents.sources import Bar, NewsItem
+
+    m = Market(
+        [Bar("BTC", t("10:00"), 100.0, start=t("09:00"))], [NewsItem("x", t("10:00"), "w", "BTC", title="BTC tanks")]
+    )
+    asked = Ask("s", m.view(t("10:00")).state("BTC"), SENTIMENT, {"tanks": -1}, None, {}, {})
+    assert rule("headline", tmp_path).answer(asked) == "negative"
+
+
+@pytest.mark.parametrize(
+    ("meant", "said"),
+    [({"sentiment": 1.0}, "long"), ({"sentiment": -0.4}, "short"), ({"sentiment": 0.0}, "flat"), ({}, "flat")],
+)
+def test_follow_takes_the_way_of_the_first_agent_it_listens_to(tmp_path, meant, said):
+    others = {name: "x" for name in meant}
+    assert rule("follow", tmp_path).answer(ask(others=others, meant=meant)) == said
+
+
+def test_follow_holds_what_is_held_when_the_other_says_keep_and_it_can(tmp_path):
+    answers = ("long", "flat", "short", "hold")
+    asked = ask(answers=answers, means={"hold": "keep"}, others={"s": "hold"}, meant={"s": "keep"})
+    assert rule("follow", tmp_path).answer(asked) == "hold"
+    assert rule("follow", tmp_path).answer(ask(others={"s": "hold"}, meant={"s": "keep"})) == "flat"
+
+
+# ------------------------------------------------------------------ what cannot be loaded
+
+
+def test_an_agent_with_no_model_yet_and_a_version_on_milli_are_refused_with_the_reason(tmp_path):
+    with pytest.raises(ModelError, match="trader has no model yet: its first round makes one"):
+        load_model(None, tmp_path, "trader")
+    with pytest.raises(ModelError, match="pulling it comes with the milli target"):
+        load_model("milli/mdl_trader", tmp_path, "trader")
+
+
+def test_a_file_or_folder_that_is_not_there_is_named(tmp_path):
+    with pytest.raises(ModelError, match="no file models.trader.onnx"):
+        load_model("models/trader.onnx", tmp_path, "trader")
+    with pytest.raises(ModelError, match="no folder models.sentiment"):
+        load_model("models/sentiment", tmp_path, "sentiment")
+
+
+def test_a_model_whose_extra_is_missing_says_which_to_install(tmp_path, monkeypatch):
+    (tmp_path / "m.onnx").write_bytes(b"not read")
+    (tmp_path / "weights").mkdir()
+    (tmp_path / "weights" / "config.json").write_text("{}")
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    monkeypatch.setitem(sys.modules, "torch", None)
+    with pytest.raises(ModelError, match=r"needs the run-onnx extra: pip install 'milli-agents\[run-onnx\]'"):
+        load_model("m.onnx", tmp_path, "trader")
+    with pytest.raises(ModelError, match=r"needs the run-llm extra: pip install 'milli-agents\[run-llm\]'"):
+        load_model("weights", tmp_path, "trader")
+
+
+# ------------------------------------------------------------------ an outside LLM
+
+
+class Post:
+    """A stand-in for the request: remembers what was asked, and answers in turn with what it was given."""
+
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), []
+
+    def __call__(self, url, headers, body):
+        self.calls.append((url, dict(headers), json.loads(body)))
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return json.dumps({"content": [{"type": "text", "text": answer}]}).encode()
+
+
+def llm(tmp_path, post, monkeypatch, most_calls=500, waits=None):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    return load_model(
+        "anthropic:claude-haiku-5-5",
+        tmp_path,
+        "trader",
+        most_calls=most_calls,
+        post=post,
+        wait=(waits if waits is not None else []).append,
+    )
+
+
+def test_an_outside_llm_is_asked_the_messages_of_the_decision(tmp_path, monkeypatch):
+    post = Post("Short. The trend turned.")
+    model = llm(tmp_path, post, monkeypatch)
+    asked = ask(position=0.5, others={"sentiment": "negative"}, meant={"sentiment": -1.0})
+    assert model.answer(asked) == "short"
+    assert model.version == "anthropic:claude-haiku-5-5"
+    url, headers, body = post.calls[0]
+    system, user = messages("trader", asked.state, LFS, 0.5, {"sentiment": "negative"})
+    assert url == "https://api.anthropic.com/v1/messages"
+    assert headers == {"x-api-key": KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    assert body == {
+        "model": "claude-haiku-5-5",
+        "max_tokens": 16,
+        "temperature": 0,
+        "system": system["content"],
+        "messages": [{"role": "user", "content": user["content"]}],
+    }
+
+
+def test_an_answer_that_names_none_of_the_answers_is_kept_as_written(tmp_path, monkeypatch):
+    model = llm(tmp_path, Post("  I would rather not\nsay  "), monkeypatch)
+    assert model.answer(ask()) == "I would rather not say"
+
+
+def test_an_agent_that_writes_text_gets_its_text(tmp_path, monkeypatch):
+    post = Post("BTC rose on a quiet day.")
+    model = llm(tmp_path, post, monkeypatch)
+    assert model.answer(ask(answers=None, agent="news")) == "BTC rose on a quiet day."
+    assert post.calls[0][2]["max_tokens"] == 256
+
+
+def test_without_a_key_nothing_is_asked(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    with pytest.raises(ModelError, match="no key for anthropic: set ANTHROPIC_API_KEY"):
+        load_model("anthropic:claude-haiku-5-5", tmp_path, "trader", post=Post("long"))
+
+
+def test_an_outside_llm_is_asked_at_most_most_calls_times_in_a_run(tmp_path, monkeypatch):
+    model = llm(tmp_path, Post("long"), monkeypatch, most_calls=2)
+    model.answer(ask())
+    model.answer(ask())
+    with pytest.raises(ModelError, match="trader has been asked 2 times, its most_calls"):
+        model.answer(ask())
+
+
+def test_a_failed_call_is_tried_once_more_and_then_stops_the_run_without_the_key(tmp_path, monkeypatch):
+    from milli_agents.runtime.models import Unanswered
+
+    waits: list[float] = []
+    post = Post(Unanswered("answered 529 Overloaded"), "flat")
+    assert llm(tmp_path, post, monkeypatch, waits=waits).answer(ask()) == "flat"
+    assert waits == [2.0] and len(post.calls) == 2
+    failing = Post(Unanswered(f"answered 401 Unauthorized: bad key {KEY}"))
+    with pytest.raises(ModelError) as caught:
+        llm(tmp_path, failing, monkeypatch).answer(ask())
+    assert "anthropic did not answer trader: answered 401 Unauthorized" in str(caught.value)
+    assert KEY not in str(caught.value)
+
+
+def test_an_answer_that_is_not_what_the_provider_sends_is_refused(tmp_path, monkeypatch):
+    class Odd(Post):
+        def __call__(self, url, headers, body):
+            return b'{"content": "no blocks"}'
+
+    with pytest.raises(ModelError, match="anthropic's answer to trader is not in the form its guide gives"):
+        llm(tmp_path, Odd(), monkeypatch).answer(ask())
+
+
+class _Server:
+    def __init__(self, status: int, body: bytes):
+        outer = self
+        self.asked: list[tuple[dict, bytes]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                outer.asked.append((self.headers, self.rfile.read(length)))  # names compared without case
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1/messages"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_the_request_itself_posts_json_and_reads_the_answer():
+    server = _Server(200, b'{"ok": true}')
+    try:
+        assert post_json(server.url, {"x-api-key": KEY}, b'{"a": 1}') == b'{"ok": true}'
+        headers, body = server.asked[0]
+        assert body == b'{"a": 1}' and headers["x-api-key"] == KEY
+    finally:
+        server.close()
+
+
+def test_a_refusal_says_what_was_answered_and_never_the_key():
+    from milli_agents.runtime.models import Unanswered
+
+    server = _Server(401, f'{{"error": "invalid x-api-key {KEY}"}}'.encode())
+    try:
+        with pytest.raises(Unanswered) as caught:
+            post_json(server.url, {"x-api-key": KEY}, b"{}", hide=KEY)
+        assert str(caught.value).startswith("answered 401 Unauthorized")
+        assert KEY not in str(caught.value)
+    finally:
+        server.close()
+
+
+def test_plain_http_is_only_for_this_machine():
+    from milli_agents.runtime.models import Unanswered
+
+    with pytest.raises(Unanswered, match="must start with https://"):
+        post_json("http://example.com/v1/messages", {}, b"{}")
+
+
+# ------------------------------------------------------------------ own code
+
+
+def test_own_code_loads_its_artifact_and_acts(tmp_path):
+    (tmp_path / "my_rl").mkdir()
+    (tmp_path / "my_rl" / "policy.py").write_text(
+        "def train(context):\n    raise NotImplementedError\n\n"
+        "class Policy:\n"
+        "    def __init__(self, text):\n        self.text = text\n"
+        "    def act(self, observation):\n"
+        "        return self.text if observation['answers'] else 0.5\n\n"
+        "def load(artifact):\n    return Policy(open(artifact, encoding='utf-8').read().strip())\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "artifact.txt").write_text("short\n", encoding="utf-8")
+    own = load_model("artifact.txt", tmp_path, "sizing", code="my_rl/policy.py")
+    assert own.answer(ask()) == "short"
+    assert own.answer(ask(answers=None)) == 0.5
+    assert own.version.startswith("own:sha256:")
+
+
+# ------------------------------------------------------------------ an ONNX file
+
+
+def _onnx(path: Path, weights: list[list[float]], bias: list[float]) -> Path:
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from onnx import TensorProto, helper
+
+    rows, cols = len(weights), len(weights[0])
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["xw"]), helper.make_node("Add", ["xw", "b"], ["y"])],
+        "policy",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, rows])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, cols])],
+        [
+            helper.make_tensor("w", TensorProto.FLOAT, [rows, cols], [v for row in weights for v in row]),
+            helper.make_tensor("b", TensorProto.FLOAT, [cols], bias),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 7
+    onnx.save(model, str(path))
+    return path
+
+
+def test_an_onnx_policy_is_shown_the_features_and_gives_a_share_or_an_answer(tmp_path):
+    # bars_shown 3: inputs are the moves 105/110-1 and 120/105-1, then the position
+    _onnx(tmp_path / "share.onnx", [[0.0], [10.0], [0.0]], [0.0])
+    policy = load_model("share.onnx", tmp_path, "trader", bars=3)
+    assert policy.answer(ask(answers=None)) == 1.0  # 10 x 0.1428..., clipped to 1
+    assert policy.version.startswith("onnx:sha256:")
+    _onnx(tmp_path / "pick.onnx", [[0.0, 0.0, 0.0], [-1.0, 0.0, 1.0], [0.0, 0.0, 0.0]], [0.0, 0.0, 0.0])
+    picker = load_model("pick.onnx", tmp_path, "trader", bars=3)
+    assert picker.answer(ask()) == "short"  # the third score is the highest
+
+
+def test_an_onnx_file_of_the_wrong_shape_is_refused(tmp_path):
+    _onnx(tmp_path / "two.onnx", [[1.0, 1.0]] * 3, [0.0, 0.0])
+    with pytest.raises(ModelError, match="gives 2 numbers: a policy gives 1, and an agent with 3 answers 3"):
+        load_model("two.onnx", tmp_path, "trader", bars=3).answer(ask())
+    with pytest.raises(ModelError, match="takes 3 numbers, and the agent shows it 5"):
+        load_model("two.onnx", tmp_path, "trader", bars=5).answer(ask(bars=5))
+
+
+# ------------------------------------------------------------------ a folder of weights
+
+
+WORDS = ["[UNK]", "[PAD]", "long", "flat", "short", "answer:", "negative", "neutral", "positive", "BTC"]
+TEMPLATE = "{% for m in messages %}{{ m['content'] }}\n{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"
+
+
+def _tiny(folder: Path, template: str | None = TEMPLATE) -> Path:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    words = Tokenizer(models.WordLevel({w: n for n, w in enumerate(WORDS)}, unk_token="[UNK]"))
+    words.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=words, unk_token="[UNK]", pad_token="[PAD]")
+    if template is not None:
+        tokenizer.chat_template = template
+    torch.manual_seed(0)
+    config = transformers.LlamaConfig(
+        vocab_size=len(WORDS),
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=1024,
+        pad_token_id=1,
+    )
+    model = transformers.LlamaForCausalLM(config)
+    model.save_pretrained(folder)
+    tokenizer.save_pretrained(folder)
+    return folder
+
+
+def _expected(folder: Path, asked: Ask, adapter: Path | None = None) -> str:
+    """The answer worked out here, the long way: the answers' first tokens at the last position."""
+    import torch
+    import transformers
+
+    tokenizer = transformers.AutoTokenizer.from_pretrained(folder)
+    model = transformers.AutoModelForCausalLM.from_pretrained(folder)
+    if adapter is not None:
+        import peft
+
+        model = peft.PeftModel.from_pretrained(model, adapter)
+    text = tokenizer.apply_chat_template(
+        messages(asked.agent, asked.state, asked.answers, asked.position, asked.others),
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    ids = tokenizer(text, return_tensors="pt", add_special_tokens=False)
+    with torch.no_grad():
+        last = model(input_ids=ids["input_ids"], attention_mask=ids["attention_mask"]).logits[0, -1]
+    firsts = [tokenizer.encode(a, add_special_tokens=False)[0] for a in asked.answers]
+    scores = [float(last[i]) for i in firsts]
+    return asked.answers[scores.index(max(scores))]
+
+
+def test_a_folder_of_weights_answers_by_the_first_token_of_each_answer(tmp_path):
+    folder = _tiny(tmp_path / "sentiment")
+    model = load_model("sentiment", tmp_path, "trader")
+    for clock in ("11:00", "12:00", "13:00", "14:00"):
+        asked = ask(clock)
+        assert model.answer(asked) == _expected(folder, asked)
+    assert model.version.startswith("weights:sha256:")
+    assert load_model("sentiment", tmp_path, "trader").version == model.version
+
+
+def test_equal_scores_give_the_first_answer_listed(tmp_path):
+    folder = _tiny(tmp_path / "even")
+    import torch
+    import transformers
+
+    model = transformers.AutoModelForCausalLM.from_pretrained(folder)
+    with torch.no_grad():
+        model.lm_head.weight.zero_()
+    model.save_pretrained(folder)
+    assert load_model("even", tmp_path, "trader").answer(ask()) == "long"
+    assert load_model("even", tmp_path, "trader").answer(ask(answers=("short", "long", "flat"))) == "short"
+
+
+def test_a_changed_weight_is_a_new_version(tmp_path):
+    folder = _tiny(tmp_path / "m")
+    import transformers
+
+    before = load_model("m", tmp_path, "trader").version
+    model = transformers.AutoModelForCausalLM.from_pretrained(folder)
+    model.lm_head.weight.data[0, 0] += 1.0
+    model.save_pretrained(folder)
+    assert load_model("m", tmp_path, "trader").version != before
+
+
+def test_an_adapter_runs_on_its_base(tmp_path):
+    peft = pytest.importorskip("peft")
+    import transformers
+
+    base = _tiny(tmp_path / "base")
+    model = transformers.AutoModelForCausalLM.from_pretrained(base)
+    lora = peft.get_peft_model(
+        model, peft.LoraConfig(r=2, lora_alpha=4, target_modules=["q_proj", "v_proj"], init_lora_weights=False)
+    )
+    lora.save_pretrained(tmp_path / "adapter")
+    adapter = load_model("adapter", tmp_path, "trader")
+    asked = ask("13:00")
+    assert adapter.answer(asked) == _expected(base, asked, adapter=tmp_path / "adapter")
+    assert adapter.version != load_model("base", tmp_path, "trader").version
+
+
+def test_an_agent_that_writes_text_gets_what_the_weights_write(tmp_path):
+    _tiny(tmp_path / "writer")
+    said = load_model("writer", tmp_path, "news", most_tokens=4).answer(ask(answers=None, agent="news"))
+    assert isinstance(said, str) and len(said.split()) <= 4
+
+
+def test_weights_without_a_chat_template_are_refused(tmp_path):
+    _tiny(tmp_path / "plain", template=None)
+    with pytest.raises(ModelError, match="plain has no chat template"):
+        load_model("plain", tmp_path, "trader")

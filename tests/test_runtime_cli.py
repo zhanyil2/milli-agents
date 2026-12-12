@@ -1,0 +1,96 @@
+"""The two-agent sample from the command line: written, then run in a backtest and on a paper day."""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+import yaml
+
+from milli_agents.cli import main
+from milli_agents.journal import Journal
+
+pytestmark = pytest.mark.portability
+
+DAY = ("--as-of", "2026-01-20T00:00:00Z", "--for", "1d")
+
+
+@pytest.fixture
+def sample(tmp_path, capsys):
+    assert main(["init", str(tmp_path), "--sample", "two-agents"]) == 0
+    written = tmp_path / "milli-agents.yaml"
+    assert f"wrote {written}" in capsys.readouterr().out
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["milli-agents.yaml"]
+    return written
+
+
+def lines(out: str) -> dict[str, str]:
+    return dict(re.findall(r"^  (\w[\w ]*): (.*)$", out, re.MULTILINE))
+
+
+def test_the_two_agent_sample_passes_check(sample, capsys):
+    assert main(["check", str(sample)]) == 0
+    assert "agents: sentiment, trader" in capsys.readouterr().out
+
+
+def test_the_two_agent_sample_runs_a_backtest(sample, tmp_path, capsys):
+    kept = tmp_path / "backtest.db"
+    args = ["backtest", str(sample), "--start", "2026-01-06T00:00:00Z", "--end", "2026-01-13T00:00:00Z"]
+    assert main([*args, "--journal", str(kept)]) == 0
+    out = capsys.readouterr().out
+    said = lines(out)
+    assert out.startswith("Backtest from 2026-01-06T00:00:00Z to 2026-01-13T00:00:00Z, every 1h.")
+    assert said["moments"] == "168"
+    assert said["decisions"] == str(168 * 2 * 2)  # two agents, two assets
+    orders, filled = re.fullmatch(r"(\d+), filled (\d+)", said["orders"]).groups()
+    assert int(orders) > 10 and filled == orders
+    with Journal(kept, create=False) as journal:
+        assert said["digest"] == journal.digest()
+        assert {d.agent for d in journal.decisions()} == {"sentiment", "trader"}
+    assert main(args) == 0  # the same again, with no journal kept, gives the same digest
+    assert lines(capsys.readouterr().out)["digest"] == said["digest"]
+
+
+def test_a_backtest_without_times_runs_over_the_whole_data(sample, capsys):
+    assert main(["backtest", str(sample)]) == 0
+    out = capsys.readouterr().out
+    # 720 made-up hourly bars from 5 January, less the longest horizon, 4h
+    assert out.startswith("Backtest from 2026-01-05T01:00:00Z to 2026-02-03T20:00:00Z, every 1h.")
+
+
+def test_the_two_agent_sample_runs_a_paper_day_as_the_backtest_of_that_day(sample, tmp_path, capsys):
+    assert main(["paper", str(sample), *DAY, "--journal", str(tmp_path / "paper.db")]) == 0
+    papered = lines(capsys.readouterr().out)
+    args = ["backtest", str(sample), "--start", "2026-01-20T00:00:00Z", "--end", "2026-01-21T00:00:00Z"]
+    assert main([*args, "--journal", str(tmp_path / "test.db")]) == 0
+    tested = lines(capsys.readouterr().out)
+    assert papered["moments"] == tested["moments"] == "24"
+    assert papered["decisions"] == tested["decisions"] == "96"
+    assert papered["orders"] == tested["orders"] and papered["worth"] == tested["worth"]
+    with Journal(tmp_path / "paper.db", create=False) as one, Journal(tmp_path / "test.db", create=False) as other:
+        assert one.decisions() == other.decisions()
+
+
+def test_a_paper_run_needs_a_journal_of_its_own(sample, tmp_path, capsys):
+    kept = str(tmp_path / "paper.db")
+    assert main(["paper", str(sample), *DAY, "--journal", kept]) == 0
+    capsys.readouterr()
+    assert main(["paper", str(sample), *DAY, "--journal", kept]) == 2
+    assert "holds decisions already: a paper run starts a journal of its own" in capsys.readouterr().err
+
+
+def test_a_team_that_cannot_run_says_why_and_runs_nothing(sample, capsys):
+    data = yaml.safe_load(sample.read_text(encoding="utf-8"))
+    data["agents"]["sentiment"]["model"] = "models/sentiment"
+    data["agents"]["trader"]["model"] = "anthropic:claude-haiku-5-5"
+    sample.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert main(["backtest", str(sample)]) == 2
+    err = capsys.readouterr().err
+    assert "the team cannot run:" in err
+    assert "agents.sentiment.model: no folder models/sentiment beside the configuration" in err
+
+
+def test_a_bad_length_of_time_is_refused_by_the_parser(sample, capsys):
+    with pytest.raises(SystemExit):
+        main(["paper", str(sample), "--for", "a day"])
+    assert "must be a whole number and a unit" in capsys.readouterr().err
