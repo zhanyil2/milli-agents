@@ -7,7 +7,9 @@ times as the journal writes them, numbers as Python's shortest form that reads b
 
 A slot with a fixed set of answers is read by the first token of each answer (`first_tokens`):
 the all-answers update raises the probability of those tokens, and the runtime picks the
-answer whose first token is the most probable. Text that a model writes is read by `parse`.
+answer whose first token is the most probable. An outside model's text is read by `parse`. A slot
+that writes its decision (grpo) is read whole, as one word, by `milli_rl.rewards.meaning_of`, as its
+rewards read it.
 """
 
 from __future__ import annotations
