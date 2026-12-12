@@ -270,7 +270,7 @@ The settings are a slot's `env`: `fees_bps` (5), `slippage_bps` (2), `horizon` (
 
 ## Running agents
 
-A team is the agents of a configuration. At each moment (a whole number of the team's steps since 1970, UTC), for each asset whose price is known, the agents decide one after another: each after the agents it `listens_to`, and shown their answers. Each is shown the state known then and nothing later. One agent may be the `trader`: it is also shown the share of the worth it holds, orders still waiting counted (as training shows it), and its answer sets the position. Every decision goes into the journal with the model's version, the share held before it (`position`, waiting orders not counted, as the environment and the rewards read it) and what the agent was shown (with the share it was shown, when an order was still waiting), and its fills and returns are joined to it.
+A team is the agents of a configuration. At each moment (a whole number of the team's steps since 1970, UTC), for each asset whose price is known, the agents decide one after another: each after the agents it `listens_to`, and shown their answers. Each is shown the state known then and nothing later. One agent may be the `trader`: it is also shown the share of the worth it holds, orders still waiting counted (as training shows it), and its answer sets the position. Every decision goes into the journal with the model's version, the share held before it (`position`, waiting orders not counted, as the environment and the rewards read it) and what the agent was shown (with the share it was shown, exact, when an order was still waiting: a language model reads it to two places and a policy clipped to -10 to 10), and its fills and returns are joined to it.
 
 ```mermaid
 flowchart LR
