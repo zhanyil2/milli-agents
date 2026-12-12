@@ -48,6 +48,7 @@ def test_the_two_agent_sample_runs_a_backtest(sample, tmp_path, capsys):
     with Journal(kept, create=False) as journal:
         assert said["digest"] == journal.digest()
         assert {d.agent for d in journal.decisions()} == {"sentiment", "trader"}
+    assert "leverage" not in said  # one asset: the trader holds the worth at most
     assert main(args) == 0  # the same again, with no journal kept, gives the same digest
     assert lines(capsys.readouterr().out)["digest"] == said["digest"]
 
@@ -95,3 +96,37 @@ def test_a_bad_length_of_time_is_refused_by_the_parser(sample, capsys):
     with pytest.raises(SystemExit):
         main(["paper", str(sample), "--for", "a day"])
     assert "must be a whole number and a unit" in capsys.readouterr().err
+
+
+ONE_DAY = ("--start", "2026-01-06T00:00:00Z", "--end", "2026-01-07T00:00:00Z")
+
+
+def test_a_trader_of_two_assets_is_told_it_can_hold_twice_the_worth(sample, capsys):
+    data = yaml.safe_load(sample.read_text(encoding="utf-8"))
+    data["data"]["market"]["assets"] = {"BTC-USD": 95000, "ETH-USD": 3300}
+    sample.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert main(["backtest", str(sample), *ONE_DAY]) == 0
+    said = lines(capsys.readouterr().out)
+    assert said["leverage"] == "the trader can hold up to 2 times the worth, 1 of it in each of 2 assets"
+
+
+def test_a_run_whose_model_cannot_answer_stops_says_why_and_ends_with_1(sample, capsys, monkeypatch):
+    from milli_agents.runtime import models
+
+    data = yaml.safe_load(sample.read_text(encoding="utf-8"))
+    data["agents"]["sentiment"]["model"] = "anthropic:claude-haiku-5-5"
+    sample.write_text(yaml.safe_dump(data), encoding="utf-8")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-0123456789abcdef")
+
+    def unreachable(*args, **kwargs):
+        raise models.Unanswered("could not be reached")
+
+    monkeypatch.setattr(models, "post_json", unreachable)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    assert main(["backtest", str(sample), *ONE_DAY]) == 1
+    said = lines(capsys.readouterr().out)
+    assert said["stopped"] == "at 2026-01-06T00:00:00Z, anthropic did not answer sentiment: could not be reached"
+    assert said["decisions"] == "0" and said["moments"] == "1"
+    assert main(["paper", str(sample), *DAY]) == 1
+    said = lines(capsys.readouterr().out)
+    assert said["stopped"] == "at 2026-01-20T00:00:00Z, anthropic did not answer sentiment: could not be reached"

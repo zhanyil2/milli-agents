@@ -211,7 +211,8 @@ def _key(provider: str) -> str:
 
 class OutsideLlm:
     """A language model asked over its provider's API with the user's own key. It does not learn,
-    and every call costs: at most `most_calls` are made in one run."""
+    and every call costs: it is asked at most `most_calls` times in one run, and each ask is tried
+    at most twice (once more after 2 seconds, when it is not answered)."""
 
     def __init__(self, provider: str, name: str, agent: str, key: str, most_calls: int, post, wait):
         self.provider, self.name, self.agent, self.key = provider, name, agent, key
@@ -233,13 +234,13 @@ class OutsideLlm:
         }
         settings = PROVIDERS[self.provider]
         headers = {"x-api-key": self.key, "anthropic-version": settings["version"], "content-type": "application/json"}
+        if self.calls >= self.most_calls:
+            raise ModelError(
+                f"{self.agent} has been asked {self.calls} times, its most_calls: raise it to ask more in one run"
+            )
+        self.calls += 1
         raw = None
         for attempt in (1, 2):
-            if self.calls >= self.most_calls:
-                raise ModelError(
-                    f"{self.agent} has been asked {self.calls} times, its most_calls: raise it to ask more in one run"
-                )
-            self.calls += 1
             try:
                 raw = self.post(settings["url"], headers, json.dumps(body).encode("utf-8"))
                 break
@@ -288,18 +289,88 @@ def _files(top: Path, under: str = "", name: str | None = None) -> list[tuple[st
     return found
 
 
-def _onnx_files(path: Path) -> list[tuple[str, Path]]:
-    """An ONNX file and the files of weights it keeps apart, which it names inside itself: each
-    file beside it, or one folder down, whose name the ONNX file holds. Its own name is left out,
-    so a renamed copy is the same version."""
-    raw = path.read_bytes()
-    files = [("model.onnx", path)]
-    here = path.parent
-    for other in sorted([*here.glob("*"), *here.glob("*/*")]):
-        named = other.relative_to(here).as_posix()
-        if other != path and other.is_file() and not named.startswith(".") and named.encode("utf-8") in raw:
-            files.append((f"data/{named}", other))
-    return files
+def _varint(data: memoryview, at: int) -> tuple[int, int]:
+    value = shift = 0
+    while True:
+        byte = data[at]
+        value |= (byte & 0x7F) << shift
+        at += 1
+        if byte < 0x80:
+            return value, at
+        shift += 7
+
+
+def _parts(data: memoryview):
+    """The length-delimited fields of a protobuf message: (field number, bytes). Others are skipped."""
+    at = 0
+    while at < len(data):
+        key, at = _varint(data, at)
+        number, kind = key >> 3, key & 7
+        if kind == 0:
+            _, at = _varint(data, at)
+        elif kind == 1:
+            at += 8
+        elif kind == 5:
+            at += 4
+        elif kind == 2:
+            size, at = _varint(data, at)
+            yield number, data[at : at + size]
+            at += size
+        else:
+            raise ValueError(f"wire type {kind}")
+
+
+def onnx_locations(model: bytes) -> list[str]:
+    """The files of weights an ONNX model keeps apart, as its tensors name them (`location` in
+    their external data), in the graph, its nodes' attributes and their subgraphs."""
+    found: set[str] = set()
+
+    def tensor(data):  # TensorProto: external_data = 13, of StringStringEntryProto (key 1, value 2)
+        for number, entry in _parts(data):
+            if number == 13:
+                said = dict(_parts(entry))
+                if bytes(said.get(1, b"")) == b"location" and said.get(2):
+                    found.add(bytes(said[2]).decode("utf-8"))
+
+    def sparse(data):  # SparseTensorProto: values = 1, indices = 2
+        for number, part in _parts(data):
+            if number in (1, 2):
+                tensor(part)
+
+    def attribute(data):  # AttributeProto: t 5, g 6, tensors 10, graphs 11, sparse_tensor 22, sparse_tensors 23
+        for number, part in _parts(data):
+            if number in (5, 10):
+                tensor(part)
+            elif number in (6, 11):
+                graph(part)
+            elif number in (22, 23):
+                sparse(part)
+
+    def graph(data):  # GraphProto: node 1 (NodeProto: attribute 5), initializer 5, sparse_initializer 15
+        for number, part in _parts(data):
+            if number == 1:
+                for inner, attr in _parts(part):
+                    if inner == 5:
+                        attribute(attr)
+            elif number == 5:
+                tensor(part)
+            elif number == 15:
+                sparse(part)
+
+    for number, part in _parts(memoryview(model)):
+        if number == 7:  # ModelProto: graph
+            graph(part)
+    return sorted(found)
+
+
+def _onnx_files(path: Path, named: str) -> list[tuple[str, Path]]:
+    """An ONNX file, under a fixed name so that a renamed copy is the same version, and the files
+    of weights it names, each under the name it gives it."""
+    try:
+        locations = onnx_locations(path.read_bytes())
+    except (ValueError, IndexError, UnicodeDecodeError):
+        raise ModelError(f"{named}: which files of weights it keeps apart cannot be read from it") from None
+    return [("model.onnx", path)] + [(f"data/{where}", path.parent / where) for where in locations]
 
 
 def _extra(name: str) -> ModelError:
@@ -322,7 +393,7 @@ class OnnxPolicy:
         except Exception as error:
             raise ModelError(f"{named} cannot be read as ONNX: {type(error).__name__}") from None
         self.input = self.session.get_inputs()[0]
-        self.version = f"onnx:sha256:{_digest(_onnx_files(path))}"
+        self.version = f"onnx:sha256:{_digest(_onnx_files(path, named))}"
 
     def answer(self, ask: Ask) -> Any:
         shown = vector(ask.state, ask.position, self.bars)

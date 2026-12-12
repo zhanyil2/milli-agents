@@ -8,10 +8,15 @@ trader's env (its step, fees, slippage and cash), and write every decision, its 
 the end, and its returns to a journal of their own. So a paper run over data that a backtest
 also covers decides and fills as the backtest does; a test checks it.
 
+Each source is pulled from far enough before the first moment that the states shown then hold
+every bar and item they would with all of the data (see `pulled_from`).
+
 The trader trades each asset as the environment (`milli_rl.env.ReplayEnv`) trades one: it holds
 its answer's share of the whole worth, sized at the last price known and filled at the close of
 the next bar. So `long` in two assets holds the worth twice over. A run stops, as the
-environment's stretch does, once the account is worth nothing.
+environment's stretch does, once the account is worth nothing, and is worth then what it was
+worth at that moment. It also stops when a model cannot answer (an outside LLM that is not
+reached, or asked past its `most_calls`), with what it did until then in the journal.
 """
 
 from __future__ import annotations
@@ -28,7 +33,8 @@ from ..config import Config, seconds
 from ..journal import Journal, micro, stamp
 from ..market import Market, MarketError
 from ..outcomes import join_fills, join_returns
-from ..sources import Source, open_sources
+from ..sources import DataError, Source, open_sources
+from .models import ModelError
 from .team import RunError, Team
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -46,12 +52,15 @@ class Ran:
     orders: int
     filled: int
     cash: float  # the account began with
-    worth: float  # at the end, by the latest prices known then
+    worth: float  # at the end, or where it stopped, by the latest prices known then
     outcomes: int  # added to the journal
     waiting: int  # returns whose horizon lies past what is known
     digest: str  # of the journal
     skipped: int = 0  # moments a paper run's clock was already a step past
     stopped: str = ""  # why it stopped before its end, if it did
+    failed: bool = False  # it stopped as a model could not answer
+    assets: int = 0  # that the trader traded
+    most_held: float = 0.0  # the largest share of the worth its answers hold in one asset
 
 
 class Clock:
@@ -116,24 +125,84 @@ def _horizons(team: Team) -> dict[str, str]:
     return {member.name: member.env.horizon for member in team.members}
 
 
-def history_of(config: Config, team: Team) -> int:
-    """How many seconds before the start data is pulled: what every agent's `bars_shown` bars
-    take, by the bar length its sources state, with two bars and the longest delay to spare.
-    Seven days when a source of bars does not state its bar."""
-    lengths, delays = [], [0]
-    for settings in config.data.values():
-        if getattr(settings, "holds", "bars") != "bars":
-            continue  # a source of items
-        bar = getattr(settings, "bar", None)
-        if bar is None:
-            return seconds("7d")
-        lengths.append(seconds(bar))
-        if getattr(settings, "delay", None):
-            delays.append(seconds(settings.delay))
-    if not lengths:
-        return seconds("7d")
-    shown = max(member.env.bars_shown for member in team.members)
-    return (shown + 2) * max(lengths) + max(delays)
+_MOST_WIDENINGS = 12  # each doubles the stretch: from a day, eleven years at most
+
+
+def _estimate(source: Source, team: Team) -> int:
+    """Seconds before the first moment a source is first pulled from: what every agent's
+    `bars_shown` bars take, by the bar it states, with two bars and its delay to spare; a day
+    when it states no bar."""
+    settings = source.settings
+    delay = seconds(settings.delay) if getattr(settings, "delay", None) else 0
+    bar = getattr(settings, "bar", None)
+    if bar is None:
+        return seconds("1d") + delay
+    return (max(member.env.bars_shown for member in team.members) + 2) * seconds(bar) + delay
+
+
+def _shown(team: Team, asset: str) -> tuple[int, int]:
+    """The most bars and items a state about `asset` shows, among the agents that decide on it."""
+    deciding = [member for member in team.members if member.assets is None or asset in member.assets]
+    bars = max((member.env.bars_shown for member in deciding), default=0)
+    return bars, max((member.env.items_shown for member in deciding), default=0)
+
+
+def _short(market: Market, team: Team, first: datetime, since: datetime, got: tuple[list, list]) -> bool:
+    """Whether a source pulled from `since` may hold too little for the states at `first`: it gave
+    nothing at all; or an asset it gives bars of shows fewer bars than an agent asks; or an
+    asset shows fewer items than an agent asks, all of them from `since` on (so an older item
+    would be among them), and the source has given items about it or about no one asset."""
+    bars, items = got
+    if not bars and not items:
+        return True
+    view = market.view(first)
+    if any(len(view.bars(asset)) < _shown(team, asset)[0] for asset in {bar.asset for bar in bars}):
+        return True
+    about = {item.asset for item in items}
+    for asset in market.assets:
+        wanted = _shown(team, asset)[1]
+        if wanted and about & {asset, ""} and sum(1 for item in view.items(asset) if item.at >= since) < wanted:
+            return True
+    return False
+
+
+def pulled_from(
+    sources: Mapping[str, Source], team: Team, first: datetime, history: str | None = None
+) -> dict[str, datetime]:
+    """Where each source is pulled from, so that the states at `first`, the first moment, show
+    every bar and item they would with all of the data: as far back as each source's estimate
+    (`_estimate`), doubled for a source while the states may lack what it gives (`_short`),
+    until it refuses so long a stretch or has been doubled `_MOST_WIDENINGS` times. A gap in
+    the data (a weekend, a quiet week of news) is no sign that nothing older is left, so a
+    source with no more to give is asked again up to that many times.
+    With `history`, every source is pulled from that long before `first`."""
+    if history is not None:
+        return {name: first - timedelta(seconds=seconds(history)) for name in sources}
+    back = {name: _estimate(source, team) for name, source in sources.items()}
+
+    def pull(name: str, seconds_back: int) -> tuple[list, list]:
+        since = first - timedelta(seconds=seconds_back)
+        return sources[name].bars(since, first), sources[name].items(since, first)
+
+    got = {name: pull(name, back[name]) for name in sources}
+    settled: set[str] = set()
+    for _ in range(_MOST_WIDENINGS):
+        market = Market([bar for bars, _ in got.values() for bar in bars], [i for _, its in got.values() for i in its])
+        short = [
+            name
+            for name in sources
+            if name not in settled and _short(market, team, first, first - timedelta(seconds=back[name]), got[name])
+        ]
+        if not short:
+            break
+        for name in short:
+            try:
+                got[name] = pull(name, back[name] * 2)
+            except DataError:  # it gives no stretch so long: the states show what it gave
+                settled.add(name)
+                continue
+            back[name] *= 2
+    return {name: first - timedelta(seconds=back[name]) for name in sources}
 
 
 class _Run:
@@ -151,11 +220,13 @@ class _Run:
         self.broker: PaperBroker | None = None
         self.own: list[str] = []  # the ids of this run's decisions
         self.decisions = self.outcomes = self.waiting = self.count = self.skipped = 0
-        self.stopped = ""
+        self.stopped, self.failed = "", False
+        self.until = end  # where it ended: its end, or where it stopped
+        self.assets = 0
 
     def check_calls(self, market: Market, count: int) -> None:
         """Refuse, before any call, a run that may ask an outside LLM more than its `most_calls`:
-        up to once a moment for each asset it decides on."""
+        up to once a moment for each asset of `market` it decides on."""
         problems = []
         for member in self.team.members:
             most = getattr(member.model, "most_calls", None)
@@ -178,31 +249,41 @@ class _Run:
             self.broker = PaperBroker(market, self.team.env.cash, self.costs)
         else:
             self.broker.update(market)
+        trader = self.team.trader
+        if trader is not None:
+            self.assets = sum(1 for asset in market.assets if trader.assets is None or asset in trader.assets)
         account = self.broker.account(at)
         if account.equity <= 0:
-            self.stopped = f"the account was worth {account.equity:,.2f} at {stamp(at)}: nothing more is traded"
+            self.stop(at, f"the account was worth {account.equity:,.2f} at {stamp(at)}: nothing more is traded")
             return False
         view = market.view(at)
         self.count += 1
-        for decision, member, meant in self.team.decide(view, market.assets, account):
-            self.decisions += self.journal.record(decision)
-            self.own.append(decision.id)
-            if member.role != "trader" or meant is None or isinstance(meant, str):
-                continue  # an analyst, or keep, or an answer with no meaning: nothing is traded
-            price = view.price(decision.asset).close
-            held = account.positions.get(decision.asset, 0.0)
-            for waiting in account.pending:
-                if waiting.asset == decision.asset:
-                    held = held + waiting.quantity
-            wanted = meant * account.equity / price - held
-            if wanted != 0:
-                self.broker.order(at, decision.asset, wanted, decision=decision.id)
+        try:
+            for decision, member, meant in self.team.decide(view, market.assets, account):
+                self.decisions += self.journal.record(decision)
+                self.own.append(decision.id)
+                if member.role != "trader" or meant is None or isinstance(meant, str):
+                    continue  # an analyst, or keep, or an answer with no meaning: nothing is traded
+                price = view.price(decision.asset).close
+                held = account.positions.get(decision.asset, 0.0)
+                for waiting in account.pending:
+                    if waiting.asset == decision.asset:
+                        held = held + waiting.quantity
+                wanted = meant * account.equity / price - held
+                if wanted != 0:
+                    self.broker.order(at, decision.asset, wanted, decision=decision.id)
+        except ModelError as error:
+            self.stop(at, f"at {stamp(at)}, {error}", failed=True)
+            return False
         return True
 
+    def stop(self, at: datetime, why: str, *, failed: bool = False) -> None:
+        self.stopped, self.failed, self.until = why, failed, at
+
     def join(self, market: Market, until: datetime | None) -> None:
-        """Join the fills known by `until` (the end, when None) and the returns the market gives
-        (all of them, when None)."""
-        limit = until if until is not None else self.end
+        """Join the fills known by `until` (where the run ended, when None) and the returns the
+        market gives (all of them, when None)."""
+        limit = until if until is not None else self.until
         fills = [order.fill for order in self.broker.orders if order.fill is not None] if self.broker else []
         joined = join_fills(self.journal, [fill for fill in fills if fill.at <= limit])
         prices = [bar.price() for asset in market.assets for bar in market.view(market.last(asset)).bars(asset)]
@@ -212,7 +293,7 @@ class _Run:
         self.waiting = joined.waiting
 
     def ran(self) -> Ran:
-        account = self.broker.account(self.end) if self.broker else None
+        account = self.broker.account(self.until) if self.broker else None
         orders = self.broker.orders if self.broker else []
         return Ran(
             self.start,
@@ -221,7 +302,7 @@ class _Run:
             self.count,
             self.decisions,
             len(orders),
-            sum(1 for order in orders if order.fill is not None and order.fill.at <= self.end),
+            sum(1 for order in orders if order.fill is not None and order.fill.at <= self.until),
             self.team.env.cash,
             account.equity if account else self.team.env.cash,
             self.outcomes,
@@ -229,15 +310,14 @@ class _Run:
             self.journal.digest(),
             skipped=self.skipped,
             stopped=self.stopped,
+            failed=self.failed,
+            assets=self.assets,
+            most_held=self.team.most_held,
         )
 
 
 def _sources(config: Config, folder: Path, sources: Mapping[str, Source] | None, **options) -> Mapping[str, Source]:
     return sources if sources is not None else open_sources(config, folder, **options)
-
-
-def _back(config: Config, team: Team, history: str | None) -> timedelta:
-    return timedelta(seconds=seconds(history) if history is not None else history_of(config, team))
 
 
 def backtest(
@@ -252,15 +332,15 @@ def backtest(
     sources: Mapping[str, Source] | None = None,
 ) -> Ran:
     """Run the team from `start` to `end` on the data its sources give, into a journal of its own.
-    `history` is how far before `start` data is pulled (`history_of` unless given), so that the
-    first states show their bars; data is pulled up to the longest horizon after `end`, so that
-    the returns of the last decisions are known."""
+    Each source is pulled from where `pulled_from` says (`history` before the first moment, when
+    given) up to the longest horizon after `end`, so that the returns of the last decisions are
+    known."""
     team = team or Team(config, folder)
     run = _Run(team, journal, start, end)
     longest = max(seconds(horizon) for horizon in _horizons(team).values())
-    market = Market.pull(
-        _sources(config, folder, sources), start - _back(config, team, history), end + timedelta(seconds=longest)
-    )
+    given = _sources(config, folder, sources)
+    froms = pulled_from(given, team, first_moment(start, team.env.step), history)
+    market = Market.pull(given, froms, end + timedelta(seconds=longest))
     times = list(moments(start, end, team.env.step))
     run.check_calls(market, len(times))
     for at in times:
@@ -288,10 +368,11 @@ def paper(
     a step past (a machine that slept) is skipped, not decided late."""
     team = team or Team(config, folder)
     run = _Run(team, journal, start, end)
-    pulled_from = _sources(config, folder, sources, now=clock.now)
-    back, step = _back(config, team, history), timedelta(seconds=seconds(team.env.step))
+    given = _sources(config, folder, sources, now=clock.now)
+    step = timedelta(seconds=seconds(team.env.step))
     times = list(moments(start, end, team.env.step))
     say = told or (lambda line: None)
+    froms: dict[str, datetime] | None = None
     last = end
     for at in times:
         clock.wait_until(at)
@@ -299,9 +380,11 @@ def paper(
             run.skipped += 1
             say(f"{stamp(at)}: skipped, as the clock was at {stamp(clock.now())} already")
             continue
-        market = Market.pull(pulled_from, start - back, at)  # from where a backtest pulls: the same states
+        if froms is None:  # where a backtest pulls from: the same states
+            froms = pulled_from(given, team, first_moment(start, team.env.step), history)
+        market = Market.pull(given, froms, at)
         if run.broker is None:
-            run.check_calls(market, len(times))
+            run.check_calls(market, len(times))  # the assets known at its first moment
         if not run.trade(market, at):
             say(f"{stamp(at)}: stopped: {run.stopped}")
             last = at
@@ -309,7 +392,9 @@ def paper(
         run.join(market, at)
         say(f"{stamp(at)}: {run.decisions} decisions, {len(run.broker.orders)} orders")
     clock.wait_until(last)
-    market = Market.pull(pulled_from, start - back, last)
+    if froms is None:
+        froms = pulled_from(given, team, first_moment(start, team.env.step), history)
+    market = Market.pull(given, froms, last)
     if run.broker is not None:
         run.broker.update(market)
     run.join(market, last)

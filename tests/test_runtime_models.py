@@ -220,6 +220,18 @@ def test_an_outside_llm_is_asked_at_most_most_calls_times_in_a_run(tmp_path, mon
         model.answer(ask())
 
 
+def test_an_ask_tried_twice_counts_once_against_most_calls(tmp_path, monkeypatch):
+    from milli_agents.runtime.models import Unanswered
+
+    post = Post(Unanswered("answered 529 Overloaded"), "flat")
+    model = llm(tmp_path, post, monkeypatch, most_calls=2)
+    assert model.answer(ask()) == "flat" and len(post.calls) == 2
+    assert model.answer(ask()) == "flat" and len(post.calls) == 3
+    with pytest.raises(ModelError, match="trader has been asked 2 times, its most_calls"):
+        model.answer(ask())
+    assert len(post.calls) == 3
+
+
 def test_a_failed_call_is_tried_once_more_and_then_stops_the_run_without_the_key(tmp_path, monkeypatch):
     from milli_agents.runtime.models import Unanswered
 
@@ -433,9 +445,9 @@ def test_a_folder_of_weights_answers_by_the_first_token_of_each_answer(tmp_path)
 
 
 def test_a_folder_of_weights_is_shown_the_chat_and_where_its_answer_begins(tmp_path):
+    folder = _tiny(tmp_path / "shown")  # skips without the extras
     import transformers
 
-    folder = _tiny(tmp_path / "shown")
     model = load_model("shown", tmp_path, "trader")
     seen, real = [], model.model
 
@@ -593,6 +605,29 @@ def test_an_onnx_version_covers_the_weights_it_keeps_apart_and_not_its_name(tmp_
     assert load_model("p0/renamed.onnx", tmp_path, "trader", bars=3).version == versions[0]
     (tmp_path / "p0" / "journal.sqlite").write_bytes(b"a file it does not name")
     assert load_model("p0/renamed.onnx", tmp_path, "trader", bars=3).version == versions[0]
+
+
+def _apart(onnx, folder: Path, weight: float, name: str, location: str) -> None:
+    """An ONNX policy whose weights are kept in `location`, a file apart."""
+    folder.mkdir(parents=True, exist_ok=True)
+    _onnx(folder / name, [[0.0], [weight], [0.0]], [0.0])
+    model = onnx.load(str(folder / name))
+    for tensor in model.graph.initializer:
+        tensor.CopyFrom(onnx.numpy_helper.from_array(onnx.numpy_helper.to_array(tensor), tensor.name))
+    (folder / location).parent.mkdir(parents=True, exist_ok=True)
+    onnx.save_model(model, str(folder / name), save_as_external_data=True, location=location, size_threshold=0)
+
+
+def test_an_onnx_version_takes_the_files_its_tensors_name_however_deep_and_no_others(tmp_path):
+    onnx = pytest.importorskip("onnx")
+    _apart(onnx, tmp_path / "a", 1.0, "m.onnx", "weights/v1/p.data")
+    _apart(onnx, tmp_path / "b", -1.0, "m.onnx", "weights/v1/p.data")
+    deep = [load_model(f"{n}/m.onnx", tmp_path, "trader", bars=3).version for n in "ab"]
+    assert deep[0] != deep[1]
+    _apart(onnx, tmp_path / "c", 1.0, "old_policy.onnx", "old_policy.onnx.data")
+    old = load_model("c/old_policy.onnx", tmp_path, "trader", bars=3).version
+    _apart(onnx, tmp_path / "c", -1.0, "policy.onnx", "policy.onnx.data")  # a name inside the old one's
+    assert load_model("c/old_policy.onnx", tmp_path, "trader", bars=3).version == old
 
 
 def test_hidden_files_beside_weights_are_not_part_of_their_version(tmp_path):
