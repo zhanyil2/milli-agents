@@ -28,8 +28,10 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    PlainValidator,
     StringConstraints,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -49,6 +51,21 @@ RewardName = Literal[
     "lateness",
     "invalid_answer",
 ]
+NEWS_REWARDS = ("event_recall", "false_alarm", "lateness")
+STEP_REWARDS = ("pnl_net", "drawdown_penalty", "turnover_penalty")  # what a policy slot is rewarded by, step by step
+# The rewards that value the position a decision takes: they need a price known after its fill.
+HOLDING_REWARDS = ("pnl_net", "drawdown_penalty", "risk_adjusted")
+# What common answers mean: for trading, the share of the worth to hold (KEEP: what was held
+# before); for sentiment, the sign is the direction; for news tracking, anything but 0 is an
+# alert. A slot's `means` adds others. "buy" and "sell" say nothing of how much, so a slot that
+# answers them says what they mean.
+KEEP = "keep"
+ANSWER_WORDS: dict[str, float | str] = {
+    "long": 1.0, "up": 1.0, "bullish": 1.0, "positive": 1.0, "yes": 1.0, "alert": 1.0, "event": 1.0,
+    "flat": 0.0, "neutral": 0.0, "none": 0.0, "no": 0.0, "quiet": 0.0,
+    "short": -1.0, "down": -1.0, "bearish": -1.0, "negative": -1.0,
+    "hold": KEEP, "keep": KEEP,
+}  # fmt: skip
 
 # An agent's name becomes part of file names later, so it must be one on every system.
 AGENT_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
@@ -148,6 +165,20 @@ def _plain(value: Any, path: tuple[str, ...] = ()) -> None:
 
 Duration = Annotated[str, AfterValidator(_duration)]
 Number = Annotated[float, BeforeValidator(_not_bool)]
+
+
+def _meaning(value: Any) -> float | str:
+    """What an answer means: a number from -1 to 1, or keep."""
+    if value == KEEP:
+        return KEEP
+    if isinstance(value, int) and not isinstance(value, bool) and -1 <= value <= 1:  # an int as an int: 10**400
+        return float(value)
+    if isinstance(value, float) and -1 <= value <= 1:  # nan is not
+        return value
+    raise ValueError(f"must be a number from -1 to 1, or keep: not {_written(value)}")
+
+
+Meaning = Annotated[float | str, PlainValidator(_meaning)]
 Whole = Annotated[int, BeforeValidator(_not_bool)]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 AgentName = Annotated[str, StringConstraints(pattern=f"^{AGENT_NAME.pattern}$"), AfterValidator(_agent_name)]
@@ -212,7 +243,31 @@ class Agent(_Settings):
 class Reward(_Settings):
     fn: RewardName
     weight: Number = Field(1.0, gt=0)
-    horizon: Duration | None = None
+    horizon: Duration | None = (
+        None  # outcome_match and the news rewards: how far ahead; the slot's horizon unless given
+    )
+    band_bps: Number | None = Field(None, ge=0, le=10_000)  # outcome_match: a move this small is none; 10 unless given
+    sources: list[Text] | None = Field(None, min_length=1)  # news rewards: an item from one of these confirms an event
+    move: Number | None = Field(
+        None, gt=0, le=100, validate_default=True
+    )  # news rewards: or a move of this share from the price (0.03 is 3%)
+
+    @field_validator("horizon", "band_bps", "sources", "move")
+    @classmethod
+    def _a_setting_of_this_reward(cls, value: Any, info: ValidationInfo) -> Any:
+        fn = info.data.get("fn")  # each setting is checked on its own, so all are reported together
+        # sources is absent from the data when it was wrong: that is reported already
+        if info.field_name == "move" and fn in NEWS_REWARDS and value is None and info.data.get("sources", 0) is None:
+            raise ValueError("or sources: say what confirms an event, sources, a move, or both")
+        if value is None or fn is None:
+            return value
+        if info.field_name == "horizon" and fn != "outcome_match" and fn not in NEWS_REWARDS:
+            raise ValueError("is for outcome_match and the news rewards; the others look over the slot's horizon")
+        if info.field_name == "band_bps" and fn != "outcome_match":
+            raise ValueError("is for outcome_match only")
+        if info.field_name in ("sources", "move") and fn not in NEWS_REWARDS:
+            raise ValueError("is for event_recall, false_alarm and lateness only")
+        return value
 
 
 class Env(_Settings):
@@ -266,6 +321,7 @@ class AllAnswers(_BuiltIn):
 
     algo: Literal["all_answers"]
     answers: list[str] = Field(min_length=2)
+    means: dict[str, Meaning] = Field(default_factory=dict)  # answers' meanings: a share from -1 to 1, or keep
     params: AllAnswersParams = Field(default_factory=AllAnswersParams)
 
     @field_validator("answers")
@@ -984,6 +1040,52 @@ def parse_config(data: dict, folder: Path | None = None, source: Path | None = N
     return config
 
 
+def _rewards_of(where: str, slot: AllAnswers | Grpo | Ppo | Sac) -> list[Problem]:
+    """What a built-in slot's rewards must fit: its env's horizon, its kind, and its answers."""
+    problems = []
+    for n, reward in enumerate(slot.reward):
+        if reward.horizon is not None and seconds(reward.horizon) > seconds(slot.env.horizon):
+            problems.append(
+                Problem(
+                    f"{where}.reward.{n}.horizon",
+                    f"is longer than the slot's env horizon, {slot.env.horizon}: nothing later is kept",
+                )
+            )
+        if slot.algo in ("ppo", "sac") and reward.fn not in STEP_REWARDS:
+            problems.append(
+                Problem(
+                    f"{where}.reward.{n}.fn",
+                    f"a policy slot is rewarded step by step, by {', '.join(STEP_REWARDS)}: not {reward.fn}",
+                )
+            )
+    if slot.algo != "all_answers":
+        return problems
+    listed = {answer.lower() for answer in slot.answers}
+    own: dict[str, str] = {}
+    for name in slot.means:
+        said = name.strip().lower()
+        if said not in listed:
+            problems.append(Problem(f"{where}.means.{name}", "is not one of the slot's answers"))
+        elif said in own:
+            problems.append(Problem(f"{where}.means.{name}", f"is given twice: {own[said]!r} is the same answer"))
+        own.setdefault(said, name)
+    if any(reward.fn != "invalid_answer" for reward in slot.reward):
+        missing = [
+            answer for answer in slot.answers if answer.lower() not in own and answer.lower() not in ANSWER_WORDS
+        ]
+        if missing:
+            names = ", ".join(repr(answer) for answer in missing)
+            problems.append(
+                Problem(
+                    f"{where}.means",
+                    f"says nothing of {names}: give each a meaning from -1 to 1 or keep, such as "
+                    f"{{{missing[0]}: 1}} (for trading, the share of the worth to hold, or keep what is held; "
+                    "for sentiment, the direction; for news, anything but 0 is an alert)",
+                )
+            )
+    return problems
+
+
 def _across_settings(config: Config, folder: Path | None) -> list[Problem]:
     """What only shows when two settings are read together."""
     problems: list[Problem] = []
@@ -991,6 +1093,8 @@ def _across_settings(config: Config, folder: Path | None) -> list[Problem]:
     slots = optimize.slots if optimize else {}
     for name, slot in slots.items():
         where = f"optimize.slots.{name}"
+        if slot.algo != "custom":
+            problems += _rewards_of(where, slot)
         if name not in config.agents:
             problems.append(Problem(where, f"no agent of this name (agents: {', '.join(config.agents)})"))
             continue

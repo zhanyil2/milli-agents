@@ -10,7 +10,7 @@ import pytest
 from hand_market import HOUR, bars, market, t
 from pytest import approx
 
-from milli_agents.config import Env, load_config
+from milli_agents.config import Env, Reward, load_config
 from milli_agents.journal import canon, digest_of, utc
 from milli_agents.market import Market, MarketError
 from milli_agents.sources import Bar, open_sources
@@ -31,7 +31,14 @@ def test_the_environment_s_steps_match_a_hand_worked_case():
     obs, info = env.reset()
     assert obs["state"] == market().view(t("10:00")).state("BTC", bars=24, items=10)
     assert obs["account"] == {"cash": 10_000.0, "units": 0.0, "position": 0.0, "equity": 10_000.0, "pending": []}
-    assert info == {"at": "2026-03-02T10:00:00Z", "equity": 10_000.0, "orders": [], "fills": [], "fees": 0.0}
+    assert info == {
+        "at": "2026-03-02T10:00:00Z",
+        "equity": 10_000.0,
+        "orders": [],
+        "fills": [],
+        "fees": 0.0,
+        "rewards": [],
+    }
 
     # At 10:00 the account is worth 10000 and BTC's last price is A's 100: all of it is 100
     # BTC. They are bought at B's close, 110 * 1.002 = 110.22, for a fee of 100 * 110.22 *
@@ -206,7 +213,73 @@ def test_the_settings_default_to_those_of_a_slot_s_env():
     assert obs["account"]["cash"] == 10_000.0 and len(env.step(1.0)[4]["fills"]) == 1
 
 
-SAMPLE_RUN = "sha256:c0943ec624d852a34eb24c7b21d1fd0a9a9dd442d4c93baca4f92a833d3d302c"
+def test_a_policy_slot_is_rewarded_step_by_step_by_the_rewards_it_names():
+    rewards = [
+        Reward(fn="pnl_net"),
+        Reward(fn="drawdown_penalty", weight=0.5),
+        Reward(fn="turnover_penalty", weight=0.1),
+    ]
+    env = ReplayEnv(market(), "BTC", t("10:00"), t("14:00"), Env(step="1h", cash=10_000, **COSTS), rewards)
+    _, info = env.reset()
+    assert info["rewards"] == []
+    # The steps of the hand-worked case above. At 10:00 all of the 10000 is put in BTC:
+    # worth 9966.978 an hour on, the first fall from the highest, 10000; all of it traded.
+    _, reward, _, _, info = env.step(1.0)
+    assert info["rewards"] == approx([-0.0033022, -0.0033022, -1.0], abs=CENT)
+    assert reward == approx(-0.0033022 - 0.5 * 0.0033022 - 0.1 * 1.0, abs=CENT)
+    # At 11:00 the 100 BTC, at 110 each, are sold: 11000 of a worth of 9966.978. The worth
+    # falls to 9435.499, and the fall from 10000 deepens by 531.479.
+    _, reward, _, _, info = env.step(0.0)
+    assert info["rewards"] == approx([-0.0531479, -0.0531479, -11_000 / 9966.978], abs=CENT)
+    worths, falls = [10_000.0, 9966.978, 9435.499], [-0.0033022, -0.0531479]
+    for action in (-1.0, -1.0):
+        _, reward, _, _, info = env.step(action)
+        worths.append(info["equity"])
+        falls.append(info["rewards"][1])
+        assert reward == approx(info["rewards"][0] + 0.5 * info["rewards"][1] + 0.1 * info["rewards"][2], abs=1e-15)
+    # Short from 12:00 the worth falls a little more, then rises past 10000 as BTC drops to 90:
+    # a step that does not deepen the fall costs nothing, and never -0.0.
+    assert falls[2] < 0 and falls[3] == 0.0 and math.copysign(1, falls[3]) == 1 and worths[4] > 10_000
+    added = 0.0
+    for fall in falls:
+        added = added + fall
+    assert added == approx(-(10_000 - min(worths)) / 10_000, abs=CENT)
+
+
+def test_the_drawdown_penalties_of_a_run_add_up_to_its_largest_fall():
+    config = load_config(resources.files("milli_agents") / "templates" / "milli-agents.yaml")
+    market_ = Market.pull(open_sources(config))
+    rewards = [Reward(fn="drawdown_penalty"), Reward(fn="turnover_penalty")]
+    env = ReplayEnv(market_, "BTC-USD", "2026-01-06T00:00:00Z", "2026-01-10T00:00:00Z", Env(), rewards)
+    _, info = env.reset()
+    worths, added, turned = [info["equity"]], 0.0, []
+    shares = (1.0, -1.0, 0.5, 1.0, 0.0, -0.5, 1.0)
+    for n in range(10_000):
+        _, reward, terminated, truncated, info = env.step(shares[n % len(shares)])
+        worths.append(info["equity"])
+        added = added + info["rewards"][0]
+        turned.append(info["rewards"][1])
+        if terminated or truncated:
+            break
+    peak, fall = worths[0], 0.0
+    for worth in worths:
+        peak = max(peak, worth)
+        fall = max(fall, peak - worth)
+    assert added == approx(-fall / 10_000, rel=1e-9) and fall > 0
+    assert max(worths) > worths[0]  # the worth rose above where it began, and fell from there
+    assert turned[0] == approx(-1.0, rel=1e-12) and turned[1] == approx(-2.0, rel=1e-2)  # long to short: twice
+
+
+def test_only_step_by_step_rewards_can_reward_the_environment():
+    with pytest.raises(MarketError, match="at least one reward"):
+        ReplayEnv(market(), "BTC", t("10:00"), t("14:00"), Env(step="1h"), [])
+    with pytest.raises(MarketError, match="rewards step by step, by pnl_net, drawdown_penalty, turnover_penalty"):
+        ReplayEnv(market(), "BTC", t("10:00"), t("14:00"), Env(step="1h"), [Reward(fn="risk_adjusted")])
+    with pytest.raises(MarketError, match="each reward must be a Reward, such as Reward"):
+        ReplayEnv(market(), "BTC", t("10:00"), t("14:00"), Env(step="1h"), ["pnl_net"])
+
+
+SAMPLE_RUN = "sha256:a68e50d23f9a39eeabd35c34a64942d2e140d8be81064515e88172c1428b739b"
 
 
 def test_a_run_over_the_sample_s_made_up_market_is_the_same_on_every_system():
