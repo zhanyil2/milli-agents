@@ -7,17 +7,26 @@ At each step the action is the share of the account's worth to hold in one asset
 (all of it short) to 1 (all of it long). The difference from what is held, with orders still
 waiting counted as held, is ordered at the step's moment and filled by the paper broker. The
 observation is what was known at the step: the market's state and the account. The reward is
-the change in the account's worth over the step, as a share of the cash it began with.
+the change in the account's worth over the step, as a share of the cash it began with
+(`pnl_net`); a slot may add `drawdown_penalty` (minus how much the step deepened the worst
+fall of the worth from its highest, as a share of that cash) and `turnover_penalty` (minus
+the share of the worth the step traded), each with its weight. The worth is looked at once a
+step, at the step's moment. For a full step that starts with no order waiting, its
+`turnover_penalty`, and its `pnl_net` times the starting cash over the worth at the step, are
+what `milli_rl.rewards` gives the same decision with a horizon of one step; its drawdown is
+over the whole stretch, where the library's is within one. (The library's position holds no
+order still waiting.)
 """
 
 from __future__ import annotations
 
 import numbers
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 
 from milli_agents.broker import Costs, PaperBroker
-from milli_agents.config import Env, seconds
+from milli_agents.config import STEP_REWARDS, Env, Reward, seconds
 from milli_agents.journal import stamp
 from milli_agents.market import Market, MarketError, moment_of
 
@@ -30,8 +39,26 @@ class ReplayEnv:
     account is worth nothing or less.
     """
 
-    def __init__(self, market: Market, asset: str, start: Any, end: Any, settings: Env | None = None):
+    def __init__(
+        self,
+        market: Market,
+        asset: str,
+        start: Any,
+        end: Any,
+        settings: Env | None = None,
+        rewards: Sequence[Reward] | None = None,
+    ):
         self.market, self.asset, self.settings = market, asset, settings or Env()
+        self.rewards = tuple(rewards) if rewards is not None else (Reward(fn="pnl_net"),)
+        if not self.rewards:
+            raise MarketError("an environment needs at least one reward")
+        for reward in self.rewards:
+            if not isinstance(reward, Reward):
+                raise MarketError(f"each reward must be a Reward, such as Reward(fn='pnl_net'): not {reward!r}")
+            if reward.fn not in STEP_REWARDS:
+                raise MarketError(
+                    f"the environment rewards step by step, by {', '.join(STEP_REWARDS)}: not {reward.fn}"
+                )
         self.start, self.end = moment_of(start, "the stretch's start"), moment_of(end, "the stretch's end")
         self.step_length = timedelta(seconds=seconds(self.settings.step))
         self.costs = Costs(self.settings.fees_bps, self.settings.slippage_bps)
@@ -61,8 +88,9 @@ class ReplayEnv:
         self.broker = PaperBroker(self.market, self.settings.cash, self.costs)
         self._now, self._over = self.start, False
         account = self.broker.account(self._now)
-        self._worth = account.equity
-        return self._observation(account), self._info(account, [], [])
+        self._worth = self._peak = account.equity
+        self._fall = 0.0  # the worst fall of the worth from its highest so far
+        return self._observation(account), self._info(account, [], [], [])
 
     def step(self, action: Any) -> tuple[dict, float, bool, bool, dict]:
         """Hold `action` of the account's worth in the asset until the next step."""
@@ -82,12 +110,22 @@ class ReplayEnv:
         before = self._now
         self._now = self.end if self.end - before <= self.step_length else before + self.step_length
         after = self.broker.account(self._now)
-        reward = (after.equity - self._worth) / self.settings.cash
-        self._worth = after.equity
+        self._peak = max(self._peak, after.equity)
+        fall = max(self._fall, self._peak - after.equity)
+        values = {
+            "pnl_net": (after.equity - self._worth) / self.settings.cash,
+            "drawdown_penalty": 0.0 - (fall - self._fall) / self.settings.cash,  # 0.0 - x: never -0.0
+            "turnover_penalty": 0.0 - abs(wanted * price) / account.equity,
+        }
+        parts = [values[reward.fn] for reward in self.rewards]
+        reward = 0.0
+        for weighted, value in zip(self.rewards, parts, strict=True):
+            reward = reward + weighted.weight * value
+        self._worth, self._fall = after.equity, fall
         terminated, truncated = after.equity <= 0, self._now >= self.end
         self._over = terminated or truncated
         came = [fill for fill in after.fills if fill.at > before]
-        return self._observation(after), reward, terminated, truncated, self._info(after, orders, came)
+        return self._observation(after), reward, terminated, truncated, self._info(after, orders, came, parts)
 
     def _observation(self, account) -> dict[str, Any]:
         view = self.market.view(self._now)
@@ -108,7 +146,7 @@ class ReplayEnv:
             },
         }
 
-    def _info(self, account, orders, fills) -> dict[str, Any]:
+    def _info(self, account, orders, fills, parts) -> dict[str, Any]:
         fees = 0.0
         for fill in fills:
             fees = fees + fill.fee
@@ -128,6 +166,7 @@ class ReplayEnv:
                 for fill in fills
             ],
             "fees": fees,
+            "rewards": parts,  # each reward's value, unweighted, in the order given
         }
 
 

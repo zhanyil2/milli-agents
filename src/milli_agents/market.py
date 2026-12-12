@@ -149,6 +149,13 @@ class Market:
         b = bisect_right(ats, moment_of(until, "a stretch's end"))
         return its[a:b] if b > a else []
 
+    def items_between(self, asset: str, after: Any, until: Any) -> list[NewsItem]:
+        """The items about `asset` (not those about no one asset) that became known after
+        `after`, up to `until` included."""
+        a = bisect_right(self._item_at, moment_of(after, "a stretch's start"))
+        b = bisect_right(self._item_at, moment_of(until, "a stretch's end"))
+        return [item for item in self._items[a:b] if item.asset == asset] if b > a else []
+
     def digest(self) -> str:
         """`sha256:` and the hash of every bar and item, written one way."""
         bars = sorted((bar for its in self._bars.values() for bar in its), key=lambda bar: (bar.at, bar.asset))
