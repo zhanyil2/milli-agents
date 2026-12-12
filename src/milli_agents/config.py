@@ -235,9 +235,57 @@ class _Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+RULES = ("flat", "momentum", "headline", "follow")  # models that are a fixed rule: no weights, nothing learns
+OUTSIDE_LLMS = ("anthropic",)  # a language model asked over the provider's API: it does not learn
+_KIND = re.compile(r"([A-Za-z][A-Za-z0-9_-]+):(.*)", re.DOTALL)  # two letters at least: C:/ is a disk
+
+
+def model_kind(model: str) -> tuple[str, str]:
+    """What kind of model `model` names, and the rest of its name: `rule`, an outside LLM's
+    provider (`anthropic`), `milli` (a version on Milli), `onnx` (a file) or `weights` (a folder)."""
+    if model.startswith("milli/"):
+        return "milli", model[len("milli/") :]
+    named = _KIND.fullmatch(model)
+    if named:
+        return named[1], named[2]
+    return ("onnx" if model.lower().endswith(".onnx") else "weights"), model
+
+
+def _model(model: str | None) -> str | None:
+    if model is None:
+        return None
+    kind, rest = model_kind(model)
+    if kind == "rule" and rest not in RULES:
+        raise ValueError(f"no rule named {rest!r} (rules: {', '.join(RULES)})")
+    if kind in OUTSIDE_LLMS and not rest.strip():
+        raise ValueError(f"names no model after {kind}:, such as {kind}:claude-haiku-5-5")
+    if kind not in ("rule", "milli", "onnx", "weights", *OUTSIDE_LLMS):
+        raise ValueError(
+            f"{kind!r} is not a kind of model: write rule:<name>, {', '.join(f'{k}:<model>' for k in OUTSIDE_LLMS)}, "
+            "milli/<name>, an .onnx file or a folder of weights"
+        )
+    if kind in ("onnx", "weights") and "\\" in model:
+        raise ValueError("write / between folders, not \\: that is the same path on every system")
+    return model
+
+
 class Agent(_Settings):
-    model: Text | None = None  # where its weights come from; none: its first round creates them
+    model: Annotated[Text, AfterValidator(_model)] | None = (
+        None  # where its weights come from; none: its first round creates them
+    )
     run: Literal["local"] = "local"  # a Milli endpoint is not an option yet
+    role: Literal["analyst", "trader"] = "analyst"  # a trader's answers set the account's position
+    answers: list[Text] | None = Field(None, min_length=1)  # what it may answer, when no slot of optimize says
+    means: dict[str, Meaning] = Field(default_factory=dict)  # those answers' meanings: a share from -1 to 1, or keep
+    listens_to: list[AgentName] = Field(default_factory=list)  # whose answers at the same moment it is shown
+    assets: list[Asset] | None = Field(None, min_length=1)  # what it decides about; none: every asset of the data
+    env: Env | None = None  # when no slot gives one: its costs, how far apart decisions are, and what it is shown
+    most_calls: Whole = Field(500, ge=1)  # an outside LLM: the most it is asked in one run
+
+    @field_validator("answers")
+    @classmethod
+    def _distinct(cls, answers: list[str] | None) -> list[str] | None:
+        return answers if answers is None else AllAnswers._distinct(answers)
 
 
 class Reward(_Settings):
@@ -280,6 +328,9 @@ class Env(_Settings):
     cash: Number = Field(10_000.0, gt=0, le=1e15)  # what the account begins with
     bars_shown: Whole = Field(24, ge=1, le=10_000)  # the latest bars an observation shows
     items_shown: Whole = Field(10, ge=0, le=10_000)  # and the latest news items
+
+
+Agent.model_rebuild()  # its env is defined above it now
 
 
 class _LlmParams(_Settings):
@@ -1115,6 +1166,7 @@ def _across_settings(config: Config, folder: Path | None) -> list[Problem]:
             wrong = _data_file(folder, source.path)
             if wrong:
                 problems.append(Problem(f"data.{name}.path", wrong))
+    problems += _team(config)
     for name, agent in config.agents.items():
         if agent.model is None and name not in slots:
             problems.append(
@@ -1127,6 +1179,150 @@ def _across_settings(config: Config, folder: Path | None) -> list[Problem]:
                 "optimize.budget", f"is required: target {paid[0]!r} costs money, so set per_round_usd and total_usd"
             )
         )
+    return problems
+
+
+def team_answers(config: Config, name: str) -> tuple[list[str] | None, dict[str, Any]]:
+    """What agent `name` may answer and what its answers mean: from the slot that trains it, or
+    from the agent. None for a slot that writes text (grpo) or gives a share (ppo, sac)."""
+    agent = config.agents[name]
+    slot = config.optimize.slots.get(name) if config.optimize else None
+    if slot is None or slot.algo == "custom":
+        return agent.answers, agent.means
+    if slot.algo == "all_answers":
+        return slot.answers, slot.means
+    return None, {}
+
+
+def env_of(config: Config, name: str) -> Env:
+    """The env of agent `name`: its slot's, its own, or the defaults."""
+    slot = config.optimize.slots.get(name) if config.optimize else None
+    if slot is not None:
+        return slot.env
+    return config.agents[name].env or Env()
+
+
+def deciding_order(config: Config) -> list[str]:
+    """The agents in the order they decide at a moment: each after the agents it listens to,
+    and otherwise in the order they are written. Agents that listen in a circle are left out;
+    a name that is no other agent is not waited for (the check reports it)."""
+    order: list[str] = []
+    waiting = list(config.agents)
+
+    def heard_all(name: str) -> bool:
+        heard = [h for h in config.agents[name].listens_to if h in config.agents and h != name]
+        return all(h in order for h in heard)
+
+    while waiting:
+        ready = next((name for name in waiting if heard_all(name)), None)
+        if ready is None:
+            break
+        order.append(ready)
+        waiting.remove(ready)
+    return order
+
+
+def _meaning_of(answer: str, means: dict[str, Any]) -> Any:
+    own = {name.strip().lower(): value for name, value in means.items()}
+    said = answer.strip().lower()
+    return own[said] if said in own else ANSWER_WORDS.get(said)
+
+
+def _team(config: Config) -> list[Problem]:
+    """What the agents must fit together as a team that runs."""
+    problems: list[Problem] = []
+    slots = config.optimize.slots if config.optimize else {}
+    traders: list[str] = []
+    for name, agent in config.agents.items():
+        where = f"agents.{name}"
+        slot = slots.get(name)
+        for heard in agent.listens_to:
+            if heard == name:
+                problems.append(
+                    Problem(f"{where}.listens_to", f"{name} listens to itself: an agent is not shown its own answer")
+                )
+            elif heard not in config.agents:
+                problems.append(
+                    Problem(f"{where}.listens_to", f"no agent named {heard!r} (agents: {', '.join(config.agents)})")
+                )
+        if agent.role == "trader":
+            if traders:
+                problems.append(
+                    Problem(f"{where}.role", f"only one agent places orders: {traders[0]} is the trader already")
+                )
+            traders.append(name)
+        if slot is not None and slot.algo == "all_answers" and agent.answers is not None:
+            problems.append(Problem(f"{where}.answers", f"are the slot's: optimize.slots.{name} lists them"))
+        if slot is not None and agent.env is not None:
+            problems.append(Problem(f"{where}.env", f"is the slot's: optimize.slots.{name} gives it"))
+        kind = model_kind(agent.model)[0] if agent.model is not None else None
+        if slot is not None and kind in OUTSIDE_LLMS:
+            problems.append(Problem(f"{where}.model", "an outside LLM does not learn: no slot can train it"))
+        elif slot is not None and slot.algo in STARTS_FROM_A_MODEL and kind in ("rule", "onnx"):
+            what = "a rule" if kind == "rule" else "an ONNX file"
+            problems.append(
+                Problem(
+                    f"{where}.model",
+                    f"a slot trained by {slot.algo} starts from a language model: a folder of weights or "
+                    f"milli/<name>, not {what}",
+                )
+            )
+        elif slot is not None and kind == "rule":
+            problems.append(Problem(f"{where}.model", "a rule does not learn: no slot can train it"))
+        answers, means = team_answers(config, name)
+        if slot is None or slot.algo == "custom":
+            listed = {answer.lower() for answer in agent.answers or ()}
+            for said in agent.means:
+                if said.strip().lower() not in listed:
+                    problems.append(Problem(f"{where}.means.{said}", "is not one of the agent's answers"))
+            if agent.role == "trader" and agent.answers is not None:
+                missing = [answer for answer in agent.answers if _meaning_of(answer, agent.means) is None]
+                if missing:
+                    names = ", ".join(repr(answer) for answer in missing)
+                    problems.append(
+                        Problem(
+                            f"{where}.means",
+                            f"says nothing of {names}: give each a meaning from -1 to 1 or keep, such as "
+                            f"{{{missing[0]}: 1}} (the share of the worth to hold, or keep what is held)",
+                        )
+                    )
+        if kind == "rule":
+            rule = model_kind(agent.model)[1]
+            if rule == "follow" and not agent.listens_to:
+                problems.append(
+                    Problem(f"{where}.model", "rule:follow follows the first agent it listens to: listens_to is empty")
+                )
+            elif answers is not None:
+                meant = {_meaning_of(answer, means) for answer in answers}
+                wanted = (0.0,) if rule == "flat" else (1.0, 0.0, -1.0)
+                lacking = [f"{value:g}" for value in wanted if value not in meant]
+                if lacking:
+                    which = "the answer that means 0" if rule == "flat" else "the answers that mean 1, 0 and -1"
+                    problems.append(
+                        Problem(
+                            f"{where}.model", f"rule:{rule} answers with {which}: none means {' or '.join(lacking)}"
+                        )
+                    )
+    circle = [name for name in config.agents if name not in deciding_order(config)]
+    if circle:
+        problems.append(
+            Problem(
+                f"agents.{circle[0]}.listens_to",
+                f"{', '.join(circle)} listen to each other in a circle: one of them must decide first",
+            )
+        )
+    if traders:
+        step = env_of(config, traders[0]).step
+        for name, agent in config.agents.items():
+            slot = slots.get(name)
+            if name == traders[0] or (agent.env is None and slot is None):
+                continue  # an agent that says no step decides at the trader's
+            own = env_of(config, name).step
+            if seconds(own) != seconds(step):
+                where = f"agents.{name}.env.step" if slot is None else f"optimize.slots.{name}.env.step"
+                problems.append(
+                    Problem(where, f"the team decides together, every {step} (the trader's step): not {own}")
+                )
     return problems
 
 
@@ -1208,6 +1404,8 @@ def _settings_at(parent: tuple) -> list[str]:
     model = _SECTIONS.get(parent)
     if model is None and len(parent) == 2 and parent[0] == "agents":
         model = Agent
+    if model is None and len(parent) == 3 and parent[0] == "agents" and parent[2] == "env":
+        model = Env
     if model is None and len(parent) >= 4 and parent[:2] == ("optimize", "slots"):
         algo, rest = parent[3], parent[4:]
         if rest == ():

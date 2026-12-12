@@ -1,4 +1,4 @@
-"""The command line: `milli-agents check | show | init | data | replay | journal`."""
+"""The command line: `milli-agents check | show | init | data | replay | journal | backtest | paper`."""
 
 from __future__ import annotations
 
@@ -6,33 +6,44 @@ import argparse
 import json
 import os
 import sys
+from datetime import timedelta
 from importlib import resources
 from pathlib import Path
 
 from . import __version__
-from .config import ConfigError, dump_yaml, load_config
+from .config import ConfigError, dump_yaml, load_config, seconds
 from .journal import KINDS, Journal, JournalError, digest_of, stamp, utc
+from .market import MarketError
 from .replay import load_day, replay, sample_day
+from .runtime.models import ModelError
+from .runtime.team import RunError
 from .sources import DataError, open_sources, written
 
 SAMPLE = ("milli-agents.yaml", "my_rl/policy.py")
+# Each sample: the files it writes, as the template's path and the path written.
+SAMPLES = {
+    "default": tuple((name, name) for name in SAMPLE),
+    "two-agents": (("two_agents/milli-agents.yaml", "milli-agents.yaml"),),
+}
 
 
 class SampleNotWritten(Exception):
     """Why `write_sample` wrote nothing."""
 
 
-def write_sample(folder: Path) -> list[Path]:
-    """Write the sample configuration and its own-code file into `folder`: both, or neither.
-    Raises `SampleNotWritten` when one of them is already there or cannot be written."""
-    targets = [folder.joinpath(*name.split("/")) for name in SAMPLE]
+def write_sample(folder: Path, sample: str = "default") -> list[Path]:
+    """Write a sample's files into `folder`: the default sample is a configuration and its
+    own-code file. All of them, or none. Raises `SampleNotWritten` when one of them is
+    already there or cannot be written."""
+    files = SAMPLES[sample]
+    targets = [folder.joinpath(*written_as.split("/")) for _, written_as in files]
     made: list[Path] = []  # the files and folders this call created, in that order
     try:
         # A link counts even when it leads nowhere: writing would go through it to somewhere else.
         present = [str(target) for target in targets if target.exists() or target.is_symlink()]
         if present:
             raise SampleNotWritten(f"already exists: {', '.join(present)}. Nothing was written.")
-        for name, target in zip(SAMPLE, targets, strict=True):
+        for (name, _), target in zip(files, targets, strict=True):
             source = resources.files("milli_agents") / "templates"
             for part in name.split("/"):
                 source = source / part
@@ -116,13 +127,14 @@ def _can_show(stream, text: str) -> bool:
 
 def _init(args: argparse.Namespace) -> int:
     try:
-        written = write_sample(args.folder)
+        written = write_sample(args.folder, args.sample)
     except SampleNotWritten as why:
         print(why, file=sys.stderr)
         return 2
     for path in written:
         print(f"wrote {path}")
-    print(f"next: milli-agents check {written[0]}")
+    then = "backtest" if args.sample == "two-agents" else "check"
+    print(f"next: milli-agents {then} {written[0]}")
     return 0
 
 
@@ -221,6 +233,69 @@ def _journal(args: argparse.Namespace) -> int:
     return 0
 
 
+def _duration(text: str) -> str:
+    try:
+        seconds(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{text!r}: {error}") from None
+    return text
+
+
+def _ran(args: argparse.Namespace, ran, how: str) -> None:
+    print(f"{how} {stamp(ran.start)} to {stamp(ran.end)}, every {ran.step}.")
+    print(f"  moments: {ran.moments}")
+    print(f"  decisions: {ran.decisions}")
+    print(f"  orders: {ran.orders}, filled {ran.filled}")
+    print(f"  worth: {ran.worth:,.2f} from {ran.cash:,.2f} ({ran.worth / ran.cash - 1:+.2%})")
+    print(f"  outcomes: {ran.outcomes}, waiting for later data {ran.waiting}")
+    print(f"  journal: {args.journal if args.journal is not None else 'none kept (--journal FILE keeps one)'}")
+    print(f"  digest: {ran.digest}")
+
+
+def _backtest(args: argparse.Namespace) -> int:
+    from .runtime.run import backtest
+    from .runtime.team import Team
+
+    config, folder = load_config(args.config), args.config.parent
+    team = Team(config, folder)
+    start, end = args.start, args.end
+    if start is None or end is None:  # the whole stretch of the data, less the returns' horizons
+        known = [bar.at for source in open_sources(config, folder).values() for bar in source.bars()]
+        if not known:
+            print(f"milli-agents backtest: {args.config} gives no bars", file=sys.stderr)
+            return 2
+        longest = max(seconds(member.env.horizon) for member in team.members)
+        start = start if start is not None else min(known)
+        end = end if end is not None else max(known) - timedelta(seconds=longest)
+    with Journal(args.journal) as journal:
+        ran = backtest(config, folder, journal, start, end, team=team)
+    _ran(args, ran, "Backtest from")
+    return 0
+
+
+def _paper(args: argparse.Namespace) -> int:
+    from .runtime.run import ReplayClock, WallClock, first_moment, paper
+    from .runtime.team import Team
+
+    config, folder = load_config(args.config), args.config.parent
+    team = Team(config, folder)
+    clock = ReplayClock(args.as_of) if args.as_of is not None else WallClock()
+    start = first_moment(clock.now(), team.env.step)
+    end = start + timedelta(seconds=seconds(args.for_))
+    how = f"Paper as of {stamp(args.as_of)}, from" if args.as_of is not None else "Paper from"
+    if args.as_of is None:
+        print(f"On paper from {stamp(start)} to {stamp(end)}: stop it with Ctrl+C.", flush=True)
+    told = None if args.as_of is not None else (lambda line: print(f"  {line}", flush=True))
+    with Journal(args.journal) as journal:
+        try:
+            ran = paper(config, folder, journal, start, end, clock=clock, team=team, told=told)
+        except KeyboardInterrupt:
+            print(f"Stopped. {journal.counts()['decisions']} decisions are in the journal.", file=sys.stderr)
+            return 130
+    _ran(args, ran, how)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # A path, or a value quoted in a refusal, can hold a character that a console with a
     # narrow encoding cannot show. It then shows an escape and the program goes on.
@@ -243,6 +318,12 @@ def main(argv: list[str] | None = None) -> int:
     show.set_defaults(run=_show)
     init = commands.add_parser("init", help="write a sample configuration into a folder")
     init.add_argument("folder", type=Path, nargs="?", default=Path("."))
+    init.add_argument(
+        "--sample",
+        choices=sorted(SAMPLES),
+        default="default",
+        help="two-agents: a team of two that runs at once on made-up data, with nothing to download",
+    )
     init.set_defaults(run=_init)
     data = commands.add_parser("data", help="say what the data sources of a configuration give, and under which terms")
     data.add_argument("config", type=Path, nargs="?", help="a configuration; left out: the sample configuration")
@@ -257,13 +338,35 @@ def main(argv: list[str] | None = None) -> int:
     journal.add_argument("file", type=Path)
     journal.add_argument("--export", type=Path, metavar="FILE", help="also write the journal as lines of JSON")
     journal.set_defaults(run=_journal)
+    tested = commands.add_parser("backtest", help="run a configuration's agents over its data, a step at a time")
+    tested.add_argument("config", type=Path)
+    tested.add_argument("--start", type=_moment, metavar="TIME", help="left out: where the data starts")
+    tested.add_argument("--end", type=_moment, metavar="TIME", help="left out: where the data ends, less the horizon")
+    tested.add_argument("--journal", type=Path, metavar="FILE", help="the journal to write; left out: none is kept")
+    tested.set_defaults(run=_backtest)
+    papered = commands.add_parser("paper", help="run a configuration's agents on paper as time passes")
+    papered.add_argument("config", type=Path)
+    papered.add_argument(
+        "--as-of",
+        type=_moment,
+        metavar="TIME",
+        help="as if it were this time, on data that exists: a paper day at once",
+    )
+    papered.add_argument(
+        "--for", dest="for_", type=_duration, default="1d", metavar="TIME", help="how long; 1d left out"
+    )
+    papered.add_argument("--journal", type=Path, metavar="FILE", help="a new journal to write; left out: none is kept")
+    papered.set_defaults(run=_paper)
 
     args = parser.parse_args(argv)
     try:
         done = args.run(args)
         sys.stdout.flush()  # here, where a full disk or a closed pipe can still be said in words
         return done
-    except (ConfigError, JournalError, DataError) as refused:
+    except (ConfigError, JournalError, DataError, MarketError) as refused:
+        print(refused, file=sys.stderr)
+        return 2
+    except (ModelError, RunError) as refused:
         print(refused, file=sys.stderr)
         return 2
     except OSError as error:

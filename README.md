@@ -9,11 +9,11 @@
   <img alt="Python 3.11 to 3.13: CI runs 3.11 and 3.13 on Linux, 3.12 on macOS and Windows" src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab">
   <img alt="Runs on macOS, Windows and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-555555">
   <img alt="Depends on pydantic and PyYAML only" src="https://img.shields.io/badge/depends%20on-pydantic%20%C2%B7%20PyYAML-555555">
-  <img alt="Built: steps RL-1 to RL-4 of the plan" src="https://img.shields.io/badge/built-RL--1%20to%20RL--4-2ea44f">
+  <img alt="Built: steps RL-1 to RL-5 of the plan" src="https://img.shields.io/badge/built-RL--1%20to%20RL--5-2ea44f">
 </p>
 
 > [!NOTE]
-> **Status: steps RL-1 to RL-4 of the plan are built.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, and a command line for the first parts. Nothing trades for real and nothing trains yet. The repository is private and not published; no licence has been chosen.
+> **Status: steps RL-1 to RL-5 of the plan are built.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, the agent runtime that runs a team in a backtest or on paper, and a command line. Nothing trades for real and nothing trains yet. The repository is private and not published; no licence has been chosen.
 
 ## How it fits together
 
@@ -44,12 +44,10 @@ flowchart TB
     %% One colour per stage. Solid = built; a class ending in p (dashed) = planned.
     classDef s1 fill:#0969da,stroke:#0969da,color:#ffffff,rx:10,ry:10
     classDef s2 fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
-    classDef s2p fill:#5a5fd61a,stroke:#5a5fd6,stroke-width:2px,stroke-dasharray:6 4,rx:10,ry:10
     classDef s3 fill:#7d4fd9,stroke:#7d4fd9,color:#ffffff,rx:10,ry:10
     classDef s4p fill:#a03fc81a,stroke:#a03fc8,stroke-width:2px,stroke-dasharray:6 4,rx:10,ry:10
     class D,M s1
-    class J s2
-    class A s2p
+    class A,J s2
     class R,P s3
     class T,G s4p
     style KNOW fill:#0969da10,stroke:#0969da80,rx:16,ry:16
@@ -59,7 +57,7 @@ flowchart TB
     linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
-One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned (agents in RL-5, the trainers in RL-6, the gate in RL-7). Once rounds are built, each will start from the best model so far and practise most where the last one lost.
+One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned (the trainers in RL-6, the gate in RL-7). Once rounds are built, each will start from the best model so far and practise most where the last one lost.
 
 | Step | What it adds | |
 |---|---|---|
@@ -68,11 +66,11 @@ One round, top to bottom. **Solid** boxes are built and **dashed** ones are plan
 | RL-2a | Data adapters, each stating the terms it relies on | ✅ built |
 | RL-3 | The replayed market, the paper broker, the environment and one-decision episodes | ✅ built |
 | RL-4 | The reward library and the pattern report | ✅ built |
-| RL-5 | The agent runtime: roles, model slots, backtest and paper | can start |
+| RL-5 | The agent runtime: roles, model slots, backtest and paper | ✅ built |
 | RL-6 | The trainers: the all-answers update, GRPO, PPO and SAC | can start |
 | RL-7 | The round controller and its gate | planned |
 
-**Contents:** [Install](#install) · [Commands](#commands) · [The configuration](#the-configuration) · [Data](#data) · [The replayed market](#the-replayed-market) · [Rewards](#rewards) · [The pattern report](#the-pattern-report) · [The journal](#the-journal) · [Development](#development)
+**Contents:** [Install](#install) · [Commands](#commands) · [The configuration](#the-configuration) · [Data](#data) · [The replayed market](#the-replayed-market) · [Running agents](#running-agents) · [Rewards](#rewards) · [The pattern report](#the-pattern-report) · [The journal](#the-journal) · [Development](#development)
 
 ## Install
 
@@ -82,10 +80,20 @@ Python 3.11 or later.
 python -m pip install .
 ```
 
+Agents whose models are rules or an outside LLM need nothing more. The others need an extra:
+
+```bash
+python -m pip install ".[run-onnx]"   # an agent whose model is an .onnx file (onnxruntime, numpy)
+python -m pip install ".[run-llm]"    # an agent whose model is a folder of weights or an adapter (torch, transformers, peft)
+```
+
 ## Commands
 
 ```bash
 milli-agents init my-system                      # writes a sample configuration and its own-code file
+milli-agents init team --sample two-agents       # writes a team of two that runs at once, with nothing to download
+milli-agents backtest team/milli-agents.yaml     # runs the agents over the data, a step at a time
+milli-agents paper team/milli-agents.yaml --as-of 2026-01-20T00:00:00Z --for 1d   # a paper day, as if it were then
 milli-agents check my-system/milli-agents.yaml   # says what is wrong, setting by setting
 milli-agents show my-system/milli-agents.yaml    # prints every setting with its default filled in
 milli-agents data                                # says what the sample's data sources give, and under which terms
@@ -136,7 +144,7 @@ One YAML file. `milli-agents init` writes a commented sample, and `milli-agents 
 |---|---|
 | `purpose` | What the system is for, in a sentence. Required. |
 | `mode` | `backtest` (default) or `paper`. Live trading is not built yet. |
-| `agents` | Each agent by name, with the `model` its weights come from. An agent with no model needs a slot that trains it. |
+| `agents` | Each agent by name, with the `model` it answers with (see [Running agents](#running-agents)). An agent with no model needs a slot that trains it. |
 | `optimize` | Leave it out and nothing learns. Otherwise: the `target`, the `rounds`, the `budget`, the `slots` and the `release` rule. |
 
 The `optimize` part of the sample, which `milli-agents init` writes:
@@ -260,7 +268,7 @@ A row that cannot be read is refused with its file, its line and the file's own 
 
 ## The replayed market
 
-What an agent learns on is the market replayed from the data sources, with every bar and item kept from the moment it became known (see Data). Python, for now; no command runs it yet.
+What an agent learns on is the market replayed from the data sources, with every bar and item kept from the moment it became known (see Data). `milli-agents backtest` and `paper` run a team on it (see [Running agents](#running-agents)); in Python:
 
 ```python
 from milli_agents.config import load_config
@@ -284,6 +292,61 @@ episodes = build(market, "BTC-USD", "2026-01-06T00:00:00Z", "2026-01-20T00:00:00
 - **One-decision episodes** (`build`) are made every `step`: the state at the moment, a position held before it, and, apart, what came later: the horizon they were made with, the price an order is sized by, the bar an order then fills at, every close and every item about the asset known up to a horizon later, and, to judge an alert that comes late, the closes and items of the horizon before. Only a reward function reads these. A moment is made only when the data goes on past the horizon (a bar opened a horizon later or after), and, for a slot rewarded by `pnl_net`, `drawdown_penalty` or `risk_adjusted` (`build`'s `rewards`, `pnl_net` unless given), only when a price is known after the order's fill and within the horizon; a moment left out is listed with the reason. A decision in the journal is judged from the same columns, rebuilt from the market. Episodes are written as lines of JSON with a first line that says how they were made; Parquet comes with the training extras.
 
 The settings are a slot's `env`: `fees_bps` (5), `slippage_bps` (2), `horizon` (24h), `step` (1h), `cash` (10000), `bars_shown` (24) and `items_shown` (10). The arithmetic is the four basic operations on numbers added up one at a time in a fixed order, so a replay gives the same numbers on every system; a run over the sample's made-up market is checked against the same digest on Linux, macOS and Windows.
+
+## Running agents
+
+A team is the agents of a configuration. At each moment (a whole number of the trader's steps since 1970, UTC), for each asset whose price is known, the agents decide one after another: each after the agents it `listens_to`, and shown their answers. Each is shown the state known then and nothing later. One agent may be the `trader`: it is also shown the share of the worth it holds, and its answer sets the position. Every decision goes into the journal with the model's version and what the agent was shown, and its fills and returns are joined to it.
+
+```mermaid
+flowchart LR
+    V["State at the moment<br/>bars · items"] --> S["sentiment<br/>rule:headline"] --> T["trader<br/>rule:follow"] --> B["Paper broker<br/>fills at the next bar"] --> J["Journal<br/>decisions · fills · returns"]
+    classDef step fill:#257de01f,stroke:#257de0
+    class V,S,T,B,J step
+```
+
+`milli-agents init team --sample two-agents` writes that team: a sentiment agent that reads the latest made-up note about each asset, and a trader that holds what it says. Both are rules, so it runs with nothing to download:
+
+```text
+$ milli-agents backtest milli-agents.yaml
+Backtest from 2026-01-05T01:00:00Z to 2026-02-03T20:00:00Z, every 1h.
+  moments: 715
+  decisions: 2860
+  orders: 1430, filled 1430
+  worth: 11,154.84 from 10,000.00 (+11.55%)
+  outcomes: 4290, waiting for later data 0
+  journal: none kept (--journal FILE keeps one)
+  digest: sha256:b115750b80ed8ba83db9d97ce607659efc864d5334e50b9e2debe2621f016d91
+```
+
+The notes are made up to be right 7 times in 10, so there is something to gain; the number says nothing of a real market.
+
+An agent's settings for running:
+
+| Setting | What it says |
+|---|---|
+| `model` | What answers, from the table below. |
+| `role` | `analyst` (default) or `trader`. At most one agent is the trader. |
+| `answers` | What the agent may answer, such as `[long, flat, short]`; the slot's, when a slot trains it with fixed answers. Needed to run, except by a trader whose model gives a share (an ONNX policy, or own code). |
+| `means` | What an answer means when its word does not say: a share from -1 to 1, or `keep`. Common words are known: `long`, `up`, `positive` mean 1; `flat`, `neutral` 0; `short`, `down`, `negative` -1; `hold` and `keep` keep what is held. Each of a trader's answers needs a meaning. |
+| `listens_to` | The agents whose answers it is shown. They decide first; a circle is refused. |
+| `assets` | The assets it decides on; all of them when left out. |
+| `env` | Its `bars_shown`, `items_shown`, and the `horizon` its returns are judged at; a trader's also sets the `step`, the costs and the `cash`. An agent with a slot uses the slot's `env`. All agents decide at the trader's step. |
+| `most_calls` | The most times an outside LLM is asked in one run (500). |
+
+| `model` | What answers | Needs |
+|---|---|---|
+| `rule:flat` · `rule:momentum` · `rule:headline` · `rule:follow` | A fixed rule: hold nothing; the way the closes shown moved; the first word with a meaning in the latest headline about the asset; the way of the first agent it listens to. | nothing |
+| `anthropic:<model>`, such as `anthropic:claude-haiku-5-5` | An outside LLM, asked at temperature 0 with your own key, from `ANTHROPIC_API_KEY` or the system's key store (keyring, under `milli-agents` / `anthropic`). It does not learn, so no slot can train it. A failed call is tried once more after 2 seconds, then the run stops; an error never shows the key. | your key; each call costs |
+| a `.onnx` file | A policy shown the moves of the latest `bars_shown` closes and the position. One output is the share to hold (clipped to -1 to 1); one output per answer picks the highest. | `run-onnx` |
+| a folder of weights, or of a LoRA adapter on its base | A language model shown the messages a slot is trained on. With fixed answers it gives the one whose first token is the most probable, which is what the all-answers update trains; otherwise it writes text. It needs a chat template, and reads only the folder (no download). | `run-llm` |
+| `milli/<name>` | A version on Milli: pulling it comes with the milli target (step RL-14). Until then, download its weights and name the folder. | |
+
+A slot with `algo: custom` runs your own code: its `load(artifact)` is given the model's path, and what it gives answers with `act(observation)`. Each decision records the model's `version`: the rule or the outside model by name, or a hash of the files (`onnx:sha256:…`, `weights:sha256:…`, an adapter with its base).
+
+- **A backtest** pulls the stretch's data once (from a week before the start to the longest horizon after the end) and moves through it a step at a time. Without `--start` and `--end`, it runs over the whole data less the longest horizon.
+- **Paper** goes by a clock. At each moment it waits until then, and 3 seconds more for the bar to settle, pulls what has become known, decides and orders; an order fills once the bar after it is known. `--as-of` runs it as if it were then, on data that exists, so a paper day takes seconds. A paper run starts a journal of its own.
+- **Both trade as the environment does.** The trader holds its answer's share of the worth, sized at the last price known and filled at the next bar's close with the trader's costs. Each step brings the holding back to the share, with a small order when only the price moved. With several assets, each has an equal part of the worth. `keep`, or an answer that names none of the answers (an outside LLM may write one), trades nothing.
+- **Tests hold them together:** the runtime places the same orders at the same prices as `ReplayEnv` over 120 steps; a paper run as of a past day decides, fills and ends worth what the backtest of that day does; and changing what became known after a moment changes nothing an agent is shown up to it.
 
 ## Rewards
 

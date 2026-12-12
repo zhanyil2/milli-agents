@@ -40,12 +40,14 @@ def messages(
 ) -> list[dict[str, str]]:
     """The chat messages of one decision: what `agent` is asked, given the `state` known at the
     moment, the share of the account's worth it held before (`position`, for a trading slot) and
-    what the agents it listens to answered at the same moment (`others`)."""
+    what the agents it listens to answered at the same moment (`others`). With no `answers`, the
+    agent writes text (a slot trained by grpo)."""
     one_word = all(len(str(answer).split()) == 1 for answer in answers)
-    system = (
-        f"You are the {agent} agent of a trading team. "
-        f"Answer with {'one word' if one_word else 'one of these'}: {_choices(answers)}."
-    )
+    if not answers:
+        asked = "Answer in a few sentences."
+    else:
+        asked = f"Answer with {'one word' if one_word else 'one of these'}: {_choices(answers)}."
+    system = f"You are the {agent} agent of a trading team. {asked}"
     lines = [f"asset: {state['asset']}", f"now: {state['at']}"]
     if position is not None:
         lines.append(f"position: {_number(position)} of the account's worth")
