@@ -83,8 +83,25 @@ def test_the_market_gives_the_bar_an_order_fills_at():
     assert m.fill("BTC", t("10:00") + timedelta(microseconds=1)).at == t("12:00")
     assert m.fill("BTC", t("13:00")).at == t("14:00") and m.fill("BTC", t("13:01")) is None
     assert m.fill("BTC", t("06:00")).at == t("10:00")
-    unopened = Market(bars(starts=False))
-    assert unopened.fill("BTC", t("10:00")).at == t("11:00") and unopened.fill("BTC", t("14:00")) is None
+    assert m.last("BTC") == t("14:00")
+
+
+NO_OPENING = (
+    "the bars of BTC do not say when they opened, so the bar an order fills at cannot be told: "
+    "give their source the length of a bar (bar:)"
+)
+
+
+def test_an_order_is_not_filled_on_bars_that_do_not_say_when_they_opened():
+    # Known 30 minutes after their close, with no opening time: at 10:20 the first bar known
+    # after the order is the one that closed at 10:00, before the order. Its close is not a fill.
+    late = [
+        Bar("BTC", t(clock) + timedelta(minutes=30), close) for clock, close in [("10:00", 100.0), ("11:00", 150.0)]
+    ]
+    with pytest.raises(MarketError) as error:
+        Market(late).fill("BTC", t("10:20"))
+    assert str(error.value) == NO_OPENING
+    assert Market(late).view(t("10:30")).price("BTC").close == 100.0  # they are still shown as they became known
 
 
 def test_the_market_gives_the_bars_that_became_known_between_two_moments():

@@ -46,6 +46,12 @@ class ReplayEnv:
             )
         if market.view(self.start).price(asset) is None:
             raise MarketError(f"no price of {asset} is known at {stamp(self.start)}, where the stretch starts")
+        if market.last(asset) < self.end:
+            raise MarketError(
+                f"the data of {asset} ends at {stamp(market.last(asset))}, before the stretch does, "
+                f"at {stamp(self.end)}: nothing is made up past the data"
+            )
+        market.fill(asset, self.start)  # refuses bars an order cannot be filled on, before the first step
         self.broker: PaperBroker | None = None  # the account of the stretch: its orders and fills
         self._over = False
 
@@ -73,7 +79,8 @@ class ReplayEnv:
                 held = held + waiting.quantity
         wanted = share * account.equity / price - held
         orders = [] if wanted == 0 else [self.broker.order(self._now, self.asset, wanted)]
-        before, self._now = self._now, min(self._now + self.step_length, self.end)
+        before = self._now
+        self._now = self.end if self.end - before <= self.step_length else before + self.step_length
         after = self.broker.account(self._now)
         reward = (after.equity - self._worth) / self.settings.cash
         self._worth = after.equity
@@ -132,7 +139,12 @@ def _share(action: Any) -> float:
         raise MarketError("an action is a number, not text")
     if not isinstance(action, numbers.Real):
         raise MarketError(f"an action is a number, not {type(action).__name__}")
-    share = float(action)
+    try:
+        share = float(action)
+    except OverflowError:  # a whole number past any float
+        raise MarketError(
+            "an action is the share of the account to hold, from -1 to 1: not a number that large"
+        ) from None
     if not -1 <= share <= 1:  # nan is neither
-        raise MarketError(f"an action is the share of the account to hold, from -1 to 1: not {action}")
+        raise MarketError(f"an action is the share of the account to hold, from -1 to 1: not {share}")
     return share

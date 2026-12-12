@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -115,17 +115,27 @@ def files(folder: Path, monkeypatch: pytest.MonkeyPatch, after: datetime | None)
         change = after is not None and T0 + (n + 1) * HOUR + timedelta(minutes=15) > after
         lines.append(",".join([stamp(T0 + n * HOUR), *(repr(v) for v in hourly(n, change))]))
     (folder / "aaa.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    rows = []
-    for n in range(40):  # stamped by their close, and known to you 30 minutes later
-        change = after is not None and T0 + (n + 1) * HOUR + timedelta(minutes=30) > after
-        o, h, low, c, v = hourly(n + 100, change)
-        rows.append({"time": stamp(T0 + (n + 1) * HOUR), "open": o, "high": h, "low": low, "close": c, "volume": v})
-    (folder / "bbb.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    items = news(after, timedelta(minutes=5), ("AAA", "BBB"))
+    for name, delay in [("bbb", 30), ("ccc", 20)]:
+        rows = []
+        for n in range(40):  # stamped by their close, and known to you `delay` minutes later
+            change = after is not None and T0 + (n + 1) * HOUR + timedelta(minutes=delay) > after
+            o, h, low, c, v = hourly(n + delay, change)
+            rows.append({"time": stamp(T0 + (n + 1) * HOUR), "open": o, "high": h, "low": low, "close": c, "volume": v})
+        (folder / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    items = news(after, timedelta(minutes=5), ("AAA", "BBB", "CCC"))
     (folder / "news.jsonl").write_text("".join(json.dumps(row) + "\n" for row in items), encoding="utf-8")
     data = {
         "aaa": {"adapter": "file", "path": "aaa.csv", "asset": "AAA", "time_is": "open", "bar": "1h", "delay": "15m"},
-        "bbb": {"adapter": "file", "path": "bbb.jsonl", "asset": "BBB", "time_is": "close", "delay": "30m"},
+        "bbb": {
+            "adapter": "file",
+            "path": "bbb.jsonl",
+            "asset": "BBB",
+            "time_is": "close",
+            "bar": "1h",
+            "delay": "30m",
+        },
+        # Bars that do not say when they opened: shown, but no order fills on them.
+        "ccc": {"adapter": "file", "path": "ccc.jsonl", "asset": "CCC", "time_is": "close", "delay": "20m"},
         "news": {"adapter": "file", "path": "news.jsonl", "holds": "items", "delay": "5m"},
     }
     return Market.pull(open_sources(system(data, folder), folder))
@@ -203,7 +213,7 @@ def h(hours: int, minutes: int = 0) -> datetime:
 # publication plus the delay. For the made-up notes, one is published every 6 hours.
 CASES = {
     "synthetic": Case(made_up, h(2), [*around(h(13)), h(18), h(23, 30), *around(h(24)), h(30, 20)]),
-    "file": Case(files, h(2), [*around(h(10, 15)), h(10, 2), h(10, 5), *around(h(12, 30)), h(20)]),
+    "file": Case(files, h(2), [*around(h(10, 15)), h(10, 2), h(10, 5), *around(h(11, 20)), *around(h(12, 30)), h(20)]),
     "api": Case(api, h(2), [*around(h(10, 10)), h(10, 1), *around(h(10, 2)), h(25, 3)]),
     **{
         name: Case(exchange(name), SINCE + 2 * HOUR, [*around(DAY + 2 * HOUR), DAY - timedelta(hours=3, minutes=20)])
@@ -216,20 +226,30 @@ def test_every_adapter_has_a_look_ahead_case():
     assert set(CASES) == set(ADAPTERS)
 
 
+POSITIONS = (-1.0, -0.5, 0.0, 0.5, 1.0)
+
+
 def observations(market: Market, asset: str, start: datetime, until: datetime) -> list[str]:
-    """The environment's observations from `start` to `until` under the same fixed actions,
-    and the orders it placed by then: an order is sized from what was known when it was placed,
-    and its size shows in an observation only once it has filled."""
+    """What the environment gives up to `until` under the same fixed actions: each step's
+    observation, reward, ends and info, and the orders it placed by then. An order is sized
+    from what was known when it was placed; its size shows in a step only once it has filled."""
     env = ReplayEnv(market, asset, start, until + 6 * HOUR, SETTINGS)
-    seen = [canon(env.reset()[0])]
+    seen = [canon(env.reset())]
     n = 0
     while True:
-        obs, _, terminated, truncated, info = env.step(ACTIONS[n % len(ACTIONS)])
+        step = env.step(ACTIONS[n % len(ACTIONS)])
         n += 1
-        if utc(info["at"]) > until or terminated or truncated:
+        if utc(step[4]["at"]) > until:
             break
-        seen.append(canon(obs))
+        seen.append(canon(step))
+        if step[2] or step[3]:
+            break
     return seen + [canon([stamp(order.at), order.quantity]) for order in env.broker.orders if order.at <= until]
+
+
+def fills(market: Market, asset: str) -> bool:
+    """Whether orders fill on the bars of `asset`: whether they say when they opened."""
+    return market.view(datetime.max.replace(tzinfo=UTC)).bars(asset)[0].start is not None
 
 
 @pytest.mark.parametrize("adapter", sorted(CASES))
@@ -237,6 +257,8 @@ def test_nothing_known_after_a_moment_changes_what_is_shown_at_it(adapter, tmp_p
     case = CASES[adapter]
     plain = case.pull(tmp_path / "plain", monkeypatch, None)
     assert plain.assets
+    tradable = [asset for asset in plain.assets if fills(plain, asset)]
+    assert tradable == [asset for asset in plain.assets if asset != "CCC"]
     for n, moment in enumerate(case.moments):
         other = case.pull(tmp_path / str(n), monkeypatch, moment)
         assert other.digest() != plain.digest(), "the case changed nothing"
@@ -248,8 +270,10 @@ def test_nothing_known_after_a_moment_changes_what_is_shown_at_it(adapter, tmp_p
             assert canon(other.view(later).state(asset)) != canon(plain.view(later).state(asset)), (
                 "nothing later changed"
             )
+            if asset not in tradable:
+                continue
             assert observations(other, asset, case.start, moment) == observations(plain, asset, case.start, moment)
-            mine, theirs = (build(m, asset, case.start, moment + MICRO, SETTINGS) for m in (plain, other))
+            mine, theirs = (build(m, asset, case.start, moment + MICRO, SETTINGS, POSITIONS) for m in (plain, other))
             assert [canon((row.at.isoformat(), row.position, row.state)) for row in theirs.rows] == [
                 canon((row.at.isoformat(), row.position, row.state)) for row in mine.rows
             ]

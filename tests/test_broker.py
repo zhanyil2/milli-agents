@@ -12,6 +12,7 @@ from milli_agents.broker import Costs, PaperBroker
 from milli_agents.journal import Decision, Journal
 from milli_agents.market import Market, MarketError
 from milli_agents.outcomes import join_fills
+from milli_agents.sources import Bar
 
 pytestmark = pytest.mark.portability
 
@@ -79,13 +80,19 @@ def test_an_order_fills_at_the_next_close_and_never_at_the_one_its_decision_saw(
     assert broker.order(t("12:00") - HOUR / 3600 / 10**6, "BTC", 1.0).fill.price == 120.0
 
 
-def test_where_bars_do_not_say_when_they_opened_an_order_fills_at_the_first_close_known_after_it():
-    broker = PaperBroker(Market(bars(starts=False)), cash=1_000.0, costs=Costs(0, 0))
-    assert [broker.order(t(clock), "BTC", 1.0).fill.at for clock in ("10:00", "10:30", "11:00")] == [
-        t("11:00"),
-        t("11:00"),
-        t("12:00"),
-    ]
+def test_bars_that_do_not_say_when_they_opened_are_refused_for_a_fill():
+    broker = PaperBroker(Market(bars(starts=False)), cash=1_000.0)
+    with pytest.raises(MarketError) as error:
+        broker.order(t("10:00"), "BTC", 1.0)
+    assert str(error.value).startswith("the bars of BTC do not say when they opened")
+    assert broker.orders == []
+
+
+def test_a_pending_order_does_not_show_how_it_will_fill():
+    broker = PaperBroker(market(), costs=Costs(0, 0))
+    placed = broker.order(t("10:00"), "BTC", 1.0)
+    [waiting] = broker.account(t("10:30")).pending
+    assert (waiting.id, waiting.quantity, waiting.fill) == ("paper-1", 1.0, None) and placed.fill.price == 110.0
 
 
 def test_with_no_costs_a_fill_is_at_the_close():
@@ -94,6 +101,18 @@ def test_with_no_costs_a_fill_is_at_the_close():
     assert (fill.price, fill.fee) == (110.0, 0.0)
     account = broker.account(t("11:00"))
     assert (account.cash, account.positions, account.equity) == (1_000.0 + 2.5 * 110, {"BTC": -2.5}, 1_000.0)
+
+
+def test_an_account_s_fills_are_in_the_order_their_orders_were_placed():
+    # A day-long bar of ETH filled at the next day's close, and an hourly one of BTC at noon:
+    # the order placed first comes first, though it became known later.
+    eth = [
+        Bar("ETH", t("10:00") + day * HOUR * 24, 10.0 + day, start=t("10:00") + (day - 1) * HOUR * 24) for day in (0, 1)
+    ]
+    broker = PaperBroker(Market([*bars(), *eth]), costs=Costs(0, 0))
+    broker.order(t("10:00"), "ETH", 1.0)
+    broker.order(t("10:30"), "BTC", 1.0)
+    assert [fill.id for fill in broker.account(t("10:00") + HOUR * 24).fills] == ["paper-1", "paper-2"]
 
 
 def test_an_account_holds_several_assets_and_drops_one_that_is_sold_out():
@@ -148,13 +167,22 @@ def test_the_paper_broker_s_fills_join_the_journal_as_a_broker_s_do():
         ("BTC", math.inf, "the quantity of an order must be a finite number"),
         ("BTC", True, "the quantity of an order must be a number, not true or false"),
         ("BTC", "1", "the quantity of an order must be a number, not text"),
+        ("BTC", 10**400, "the quantity of an order must be a finite number"),
+        ("BTC", 1e307, "the quantity of an order is too large: what it costs cannot be worked out"),
+        ("BTC", (1.0, "x" * 65), "the decision of an order is 65 characters long, and may be at most 64"),
+        ("BTC", (1.0, ""), "the decision of an order is empty"),
+        ("BTC", (1.0, 7), "the decision of an order must be text, not int"),
     ],
 )
 def test_an_order_that_cannot_be_placed_is_refused_in_words(asset, quantity, says):
     broker = PaperBroker(market())
+    quantity, decision = quantity if isinstance(quantity, tuple) else (quantity, None)
     with pytest.raises(MarketError) as error:
-        broker.order(t("10:00"), asset, quantity)
+        broker.order(t("10:00"), asset, quantity, decision=decision)
     assert str(error.value) == says
+    with pytest.raises(MarketError):  # whether or not the data has a bar to fill it at
+        broker.order(t("14:30"), asset, quantity, decision=decision)
+    assert broker.orders == []
 
 
 def test_orders_are_placed_in_the_order_of_their_time():
@@ -173,6 +201,8 @@ def test_orders_are_placed_in_the_order_of_their_time():
         (lambda: PaperBroker(market(), cash=0.0), "the cash an account begins with must be above 0"),
         (lambda: PaperBroker(market(), cash=-5.0), "the cash an account begins with must be above 0"),
         (lambda: PaperBroker(market(), cash=math.inf), "the cash an account begins with must be a finite number"),
+        (lambda: PaperBroker(market(), cash=10**400), "the cash an account begins with must be a finite number"),
+        (lambda: Costs(fees_bps=10**400), "fees_bps must be a finite number"),
         (lambda: Costs(fees_bps=-1), "fees_bps must be 0 or more"),
         (lambda: Costs(slippage_bps=math.nan), "slippage_bps must be a finite number"),
         (lambda: Costs(slippage_bps=10_000), "slippage_bps must be below 10000: a price cannot fall to 0 or below"),

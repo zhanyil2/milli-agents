@@ -46,6 +46,8 @@ def finite(value: Any, what: str) -> float:
         raise MarketError(f"{what} must be a number, not text")
     try:
         number = float(value)
+    except OverflowError:  # a whole number past any float
+        raise MarketError(f"{what} must be a finite number") from None
     except (TypeError, ValueError):
         raise MarketError(f"{what} must be a number, not {type(value).__name__}") from None
     if not math.isfinite(number):
@@ -59,6 +61,9 @@ class Market:
     The same record handed over twice, by two pulls that overlap, counts once; two records
     that claim the same moment and differ are refused. So are bars of one asset that do not
     open one after another, since then the bar an order fills at could not be told.
+
+    An order fills only on bars that say when they opened: a file or an API whose times are
+    bars' closes needs the length of a bar (`bar:`) for that.
     """
 
     def __init__(self, bars: Iterable[Bar] = (), items: Iterable[NewsItem] = ()):
@@ -117,15 +122,25 @@ class Market:
     def fill(self, asset: str, at: Any) -> Bar | None:
         """The bar whose close fills a market order placed at `at`, or None if the data has none.
 
-        Where bars say when they opened, it is the first bar that opened at or after the
-        order: the bar the order was decided on has closed by then, so its close is never
-        the price. Where they do not, it is the first bar that became known after the order.
+        It is the first bar that opened at or after the order. So the bar the order was
+        decided on has closed by then, and the price is never older than the order. Bars that
+        do not say when they opened are refused: the first one known after the order may
+        have closed before it, a delay earlier, and its close would be a price from the past.
         """
         at = moment_of(at, "an order")
         its = self._of(asset)
         starts = self._starts.get(asset)
-        n = bisect_left(starts, at) if starts is not None else bisect_right(self._at[asset], at)
+        if starts is None:
+            raise MarketError(
+                f"the bars of {asset} do not say when they opened, so the bar an order fills at cannot be told: "
+                "give their source the length of a bar (bar:)"
+            )
+        n = bisect_left(starts, at)
         return its[n] if n < len(its) else None
+
+    def last(self, asset: str) -> datetime:
+        """When the latest bar of `asset` became known: where its data ends."""
+        return self._of(asset)[-1].at
 
     def between(self, asset: str, after: Any, until: Any) -> list[Bar]:
         """The bars of `asset` that became known after `after`, up to `until` included."""

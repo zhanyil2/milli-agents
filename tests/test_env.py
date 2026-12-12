@@ -7,13 +7,13 @@ import math
 from importlib import resources
 
 import pytest
-from hand_market import bars, market, t
+from hand_market import HOUR, bars, market, t
 from pytest import approx
 
 from milli_agents.config import Env, load_config
-from milli_agents.journal import canon, digest_of
+from milli_agents.journal import canon, digest_of, utc
 from milli_agents.market import Market, MarketError
-from milli_agents.sources import open_sources
+from milli_agents.sources import Bar, open_sources
 from milli_rl.env import ReplayEnv
 
 pytestmark = pytest.mark.portability
@@ -134,7 +134,8 @@ def test_reset_starts_the_same_stretch_again():
     "action, says",
     [
         (1.5, "an action is the share of the account to hold, from -1 to 1: not 1.5"),
-        (-2, "an action is the share of the account to hold, from -1 to 1: not -2"),
+        (-2, "an action is the share of the account to hold, from -1 to 1: not -2.0"),
+        (10**400, "an action is the share of the account to hold, from -1 to 1: not a number that large"),
         (math.nan, "an action is the share of the account to hold, from -1 to 1: not nan"),
         (True, "an action is a number, not true or false"),
         ("1", "an action is a number, not text"),
@@ -167,12 +168,36 @@ def test_a_step_before_reset_is_refused():
             "the stretch from 2026-03-02T10:00:00Z to 2026-03-02T10:30:00Z is shorter than one step of 1h",
         ),
         ("BTC", "09:00", "12:00", "1h", "no price of BTC is known at 2026-03-02T09:00:00Z, where the stretch starts"),
+        (
+            "BTC",
+            "10:00",
+            "14:01",
+            "1h",
+            "the data of BTC ends at 2026-03-02T14:00:00Z, before the stretch does, at 2026-03-02T14:01:00Z: "
+            "nothing is made up past the data",
+        ),
     ],
 )
 def test_a_stretch_that_cannot_be_stepped_through_is_refused(asset, start, end, step, says):
     with pytest.raises(MarketError) as error:
         ReplayEnv(market(), asset, t(start), t(end), Env(step=step))
     assert str(error.value) == says
+
+
+def test_bars_an_order_cannot_be_filled_on_are_refused_before_the_first_step():
+    with pytest.raises(MarketError) as error:
+        ReplayEnv(Market(bars(starts=False)), "BTC", t("10:00"), t("14:00"))
+    assert str(error.value).startswith("the bars of BTC do not say when they opened")
+
+
+def test_a_stretch_that_ends_at_the_last_moment_there_is_is_stepped_through():
+    last = utc("9999-12-31T23:59:59.999999Z")
+    closes = [Bar("BTC", last - HOUR * (3 - n), 100.0 + n, start=last - HOUR * (4 - n)) for n in range(4)]
+    env = ReplayEnv(Market(closes), "BTC", last - HOUR * 3, last, Env(step="2h", fees_bps=0, slippage_bps=0))
+    env.reset()
+    assert env.step(1.0)[4]["at"] == "9999-12-31T22:59:59.999999Z"  # three hours before, and two on
+    obs, _, _, truncated, info = env.step(1.0)
+    assert (info["at"], truncated) == ("9999-12-31T23:59:59.999999Z", True)
 
 
 def test_the_settings_default_to_those_of_a_slot_s_env():

@@ -25,6 +25,7 @@ from milli_agents.journal import canon, digest_of, stamp
 from milli_agents.market import Market, MarketError, count_of, finite, moment_of
 
 FORMAT = "milli-agents one-decision episodes, version 1"
+MOST = 1_000_000  # moments one call goes through
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,8 @@ def build(
     if asset not in market.assets:
         raise MarketError(f"there are no prices of {asset} in the market")
     seed = count_of(seed, "the seed", 0)
+    if isinstance(positions, (str, bytes)) or not isinstance(positions, Sequence):
+        raise MarketError("positions must be a list of shares of the account, from -1 to 1")
     if not positions:
         raise MarketError("positions must name at least one position")
     held = [finite(p, "a position") for p in positions]
@@ -98,12 +101,22 @@ def build(
         if not -1 <= p <= 1:
             raise MarketError(f"a position is a share of the account, from -1 to 1: not {p}")
     step, horizon = timedelta(seconds=seconds(settings.step)), timedelta(seconds=seconds(settings.horizon))
+    moments = -(-(end - start) // step)
+    if moments > MOST:
+        raise MarketError(
+            f"from {stamp(start)} to {stamp(end)} every {settings.step} is {moments} moments, "
+            f"and at most {MOST:,} are made at once"
+        )
     rows: list[Episode] = []
     left_out: list[tuple[datetime, str]] = []
-    t = start
-    while t < end:
+    for n in range(moments):
+        t = start + n * step
         view = market.view(t)
-        entry, leave = market.fill(asset, t), market.fill(asset, t + horizon)
+        try:
+            leave = market.fill(asset, t + horizon)
+        except OverflowError:  # a horizon past the year 9999
+            leave = None
+        entry = market.fill(asset, t)
         if view.price(asset) is None:
             left_out.append((t, "no price is known yet"))
         elif entry is None or leave is None:
@@ -117,7 +130,6 @@ def build(
             position = held[_draw(seed, asset, t) % len(held)]
             state = view.state(asset, bars=settings.bars_shown, items=settings.items_shown)
             rows.append(Episode(t, asset, position, state, later))
-        t += step
     header = {
         "format": FORMAT,
         "asset": asset,
