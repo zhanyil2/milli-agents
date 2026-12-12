@@ -515,10 +515,26 @@ def test_an_agent_that_writes_text_gets_what_the_weights_write(tmp_path):
     assert isinstance(said, str) and len(said.split()) <= 4
 
 
-def test_weights_without_a_chat_template_are_refused(tmp_path):
-    _tiny(tmp_path / "plain", template=None)
-    with pytest.raises(ModelError, match="plain has no chat template"):
-        load_model("plain", tmp_path, "trader")
+def test_weights_without_a_chat_template_are_shown_the_messages_as_their_trainer_renders_them(tmp_path):
+    folder = _tiny(tmp_path / "plain", template=None)  # skips without the extras
+    import transformers
+
+    from milli_rl.prompts import render
+
+    model = load_model("plain", tmp_path, "trader")
+    seen, real = [], model.model
+
+    def recording(**given):
+        seen.append(given["input_ids"][0].tolist())
+        return real(**given)
+
+    model.model = recording
+    asked = ask("13:00", position=0.25)
+    model.answer(asked)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(folder)
+    text = render(tokenizer, messages("trader", asked.state, LFS, 0.25))
+    assert text.endswith("answer:\n") and "\n\nasset: BTC" in text
+    assert seen == [tokenizer(text, add_special_tokens=False)["input_ids"]]
 
 
 # ------------------------------------------------------------------ after the review
