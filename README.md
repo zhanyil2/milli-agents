@@ -2,7 +2,7 @@
 
 A framework for multi-agent trading systems whose models learn by reinforcement learning in rounds, with [Milli](https://milli.training) as the default training backend. It runs on macOS, Windows and Linux.
 
-**Status: step RL-2 of the plan.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, and a command line for both. Nothing trades and nothing trains yet. The repository is private and not published; no licence has been chosen.
+**Status: step RL-3 of the plan.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, and a command line for the first parts. Nothing trades for real and nothing trains yet. The repository is private and not published; no licence has been chosen.
 
 ## Install
 
@@ -126,6 +126,33 @@ Written by hand, the terms the source relies on are the `api` adapter's: that yo
 **When a bar became known.** A file or an API says when each bar *was*; when it *became known* has to be said. So `time_is` is required: `close` when a row's time is the bar's close, `open` when it is its open, with `bar` for its length (a bar that opened at 09:00 with `bar: 1h` is known at 10:00, and never at 09:00). `delay` adds what the feed took to publish. A row named by its day alone (`2026-01-05`) is a daily bar named by its open: say `time_is: open` and `bar: 1d`, and the bar is known when the day is over. With `time_is: close` such a row is refused, since the close would count as known when its day began, and so is a news item dated by its day alone. Times are written with a zone, or the source says one (`zone: "+00:00"`), or they are counted since 1970 (`times: seconds`, `milliseconds`, `microseconds`). A bar that has not closed by the time an API is asked is not handed over, whatever the API sends. Closed is closed by this machine's clock and, where the answer says when it was made, closed two seconds before that: an answer is dated in whole seconds (its `Date`, less its `Age` when it is a copy from a cache; at Bybit, the time the answer names), and a candle takes a moment to settle. So a pull made within two seconds of a close does not hand that bar over yet, and a later pull does. An answer that says it was made before a bar it holds had opened is refused: one of the two is wrong. Kraken and OKX mark what is still forming, and their bars are left out by that mark as well; a mark in another form than their guides give is refused. Binance, Bybit and Coinbase mark nothing, so an answer of theirs that does not say when it was made is refused. An `api` source written by hand is read by this machine's clock alone where its answers carry no date. A clock that runs behind holds back the newest bars without a word; one that runs ahead is caught only where the answer is dated or marked.
 
 A row that cannot be read is refused with its file, its line and the file's own name for the column. Two rows for one bar that do not agree are refused; the same row twice counts once. Not read in this step: Parquet and Excel files, time zones by name (`Europe/Paris`), numbers with a decimal comma, an API that hands on a cursor from one answer to the next, and a signed request.
+
+## The replayed market
+
+What an agent learns on is the market replayed from the data sources, with every bar and item kept from the moment it became known (see Data). Python, for now; no command runs it yet.
+
+```python
+from milli_agents.config import load_config
+from milli_agents.market import Market
+from milli_agents.sources import open_sources
+from milli_rl.env import ReplayEnv
+from milli_rl.episodes import build
+
+config = load_config("milli-agents.yaml")
+market = Market.pull(open_sources(config), "2026-01-05T00:00:00Z", "2026-02-01T00:00:00Z")
+settings = config.optimize.slots["trader"].env
+
+market.view("2026-01-10T12:00:00Z").state("BTC-USD")  # what was known then: the latest bars and items
+env = ReplayEnv(market, "BTC-USD", "2026-01-06T00:00:00Z", "2026-01-20T00:00:00Z", settings)
+episodes = build(market, "BTC-USD", "2026-01-06T00:00:00Z", "2026-01-20T00:00:00Z", settings)
+```
+
+- **A view** at a moment shows only what was known then: a bar from its close (plus the source's delay) and an item from its publication (plus the feed's delay). A state is the latest `bars_shown` bars of an asset and the latest `items_shown` items about it or about no one asset. Prompts and observations are built from a state and from nothing else of the market, and a test checks this on every data source: it changes every record that became known after a moment and requires the state, the observations and the episodes up to that moment to stay the same, byte for byte.
+- **The paper broker** fills a market order at the close of the first bar that opened at or after the order, so never at a price the decision has already seen, nor at one older than the order. It needs bars that say when they opened: a file or an API whose times are bars' closes is given the length of a bar (`bar:`). Slippage moves the price against the order (a buyer pays more, a seller gets less), and the fee is a share of what was traded. A fill counts from the moment its bar became known. An order the data has no bar for does not fill. Shorts and negative cash are allowed; limits on them come with the risk rules.
+- **The environment** (`ReplayEnv`) has Gymnasium's calls, `reset()` and `step(action)`, without needing Gymnasium. An action is the share of the account's worth to hold, from -1 to 1; orders still waiting count as held. The observation is the state and the account; the reward is the change in the account's worth over a step, as a share of the cash it began with. The stretch ends at its end (truncated) or when the account is worth nothing (terminated), and may not run past the asset's data.
+- **One-decision episodes** (`build`) are made every `step`: the state at the moment, a position held before it, and, apart, what came later: the bar an order then fills at, the bar an order a `horizon` later fills at, and every close in between. Only a reward function reads what came later. Episodes are written as lines of JSON with a first line that says how they were made; Parquet comes with the training extras.
+
+The settings are a slot's `env`: `fees_bps` (5), `slippage_bps` (2), `horizon` (24h), `step` (1h), `cash` (10000), `bars_shown` (24) and `items_shown` (10). The arithmetic is the four basic operations on numbers added up one at a time in a fixed order, so a replay gives the same numbers on every system; a run over the sample's made-up market is checked against the same digest on Linux, macOS and Windows.
 
 ## The journal
 
