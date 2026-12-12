@@ -67,7 +67,9 @@ Rules that hold across settings:
 
 - A target that costs money (`milli`, `aws`, `azure`, `gcp`) needs a `budget` with `per_round_usd` and `total_usd`.
 - A slot must name an agent, and a slot trained by `all_answers` or `grpo` needs that agent to have a model.
-- Rewards come from the built-in list: `pnl_net`, `drawdown_penalty`, `turnover_penalty`, `risk_adjusted`, `outcome_match`, `event_recall`, `false_alarm`, `lateness`, `invalid_answer`.
+- Rewards come from the built-in list: `pnl_net`, `drawdown_penalty`, `turnover_penalty`, `risk_adjusted`, `outcome_match`, `event_recall`, `false_alarm`, `lateness`, `invalid_answer` (see Rewards). A reward's own `horizon` may not be longer than its slot's `env.horizon`.
+- A `ppo` or `sac` slot is rewarded step by step, so only by `pnl_net`, `drawdown_penalty` and `turnover_penalty`.
+- Each answer of an `all_answers` slot must mean something to its rewards: common words do (see Rewards), and `means` gives any other answer its meaning, a number from -1 to 1 or `keep`, such as `means: {buy: 1, sell: 0, trim: keep}`. A slot rewarded only by `invalid_answer` needs none.
 - A setting that is unknown, or given twice, is refused. Nothing is silently ignored.
 
 ## Data
@@ -149,10 +151,54 @@ episodes = build(market, "BTC-USD", "2026-01-06T00:00:00Z", "2026-01-20T00:00:00
 
 - **A view** at a moment shows only what was known then: a bar from its close (plus the source's delay) and an item from its publication (plus the feed's delay). A state is the latest `bars_shown` bars of an asset and the latest `items_shown` items about it or about no one asset. Prompts and observations are built from a state and from nothing else of the market, and a test checks this on every data source: it changes every record that became known after a moment and requires the state, the observations and the episodes up to that moment to stay the same, byte for byte.
 - **The paper broker** fills a market order at the close of the first bar that opened at or after the order, so never at a price the decision has already seen, nor at one older than the order. It needs bars that say when they opened: a file or an API whose times are bars' closes is given the length of a bar (`bar:`). Slippage moves the price against the order (a buyer pays more, a seller gets less), and the fee is a share of what was traded. A fill counts from the moment its bar became known. An order the data has no bar for does not fill. Shorts and negative cash are allowed; limits on them come with the risk rules.
-- **The environment** (`ReplayEnv`) has Gymnasium's calls, `reset()` and `step(action)`, without needing Gymnasium. An action is the share of the account's worth to hold, from -1 to 1; orders still waiting count as held. The observation is the state and the account; the reward is the change in the account's worth over a step, as a share of the cash it began with. The stretch ends at its end (truncated) or when the account is worth nothing (terminated), and may not run past the asset's data.
-- **One-decision episodes** (`build`) are made every `step`: the state at the moment, a position held before it, and, apart, what came later: the bar an order then fills at, the bar an order a `horizon` later fills at, and every close in between. Only a reward function reads what came later. Episodes are written as lines of JSON with a first line that says how they were made; Parquet comes with the training extras.
+- **The environment** (`ReplayEnv`) has Gymnasium's calls, `reset()` and `step(action)`, without needing Gymnasium. An action is the share of the account's worth to hold, from -1 to 1; orders still waiting count as held. The observation is the state and the account; the reward is the change in the account's worth over a step, as a share of the cash it began with (`pnl_net`), less the slot's `drawdown_penalty` (how much the step deepened the worst fall of the worth from its highest) and `turnover_penalty` (the share of the worth the step traded), each times its weight. The info of a step lists each reward's value. For a full step (the last of a stretch may be shorter) that starts with no order waiting, its `turnover_penalty`, and its `pnl_net` times the starting cash over the worth at the step, are what the reward library gives the same decision with a horizon of one step (a test checks this step by step); its drawdown is over the whole stretch. The stretch ends at its end (truncated) or when the account is worth nothing (terminated), and may not run past the asset's data.
+- **One-decision episodes** (`build`) are made every `step`: the state at the moment, a position held before it, and, apart, what came later: the horizon they were made with, the price an order is sized by, the bar an order then fills at, every close and every item about the asset known up to a horizon later, and, to judge an alert that comes late, the closes and items of the horizon before. Only a reward function reads these. A moment is made only when the data goes on past the horizon (a bar opened a horizon later or after), and, for a slot rewarded by `pnl_net`, `drawdown_penalty` or `risk_adjusted` (`build`'s `rewards`, `pnl_net` unless given), only when a price is known after the order's fill and within the horizon; a moment left out is listed with the reason. A decision in the journal is judged from the same columns, rebuilt from the market. Episodes are written as lines of JSON with a first line that says how they were made; Parquet comes with the training extras.
 
 The settings are a slot's `env`: `fees_bps` (5), `slippage_bps` (2), `horizon` (24h), `step` (1h), `cash` (10000), `bars_shown` (24) and `items_shown` (10). The arithmetic is the four basic operations on numbers added up one at a time in a fixed order, so a replay gives the same numbers on every system; a run over the sample's made-up market is checked against the same digest on Linux, macOS and Windows.
+
+## Rewards
+
+A reward judges one decision from what came after it. The same functions judge an episode in a training job, every answer to an episode at once (the all-answers update) and a decision in the journal, so all three give the same numbers. A slot names its rewards with a weight each, and its reward is their weighted sum, added in the order written.
+
+```python
+from milli_agents.journal import Journal
+from milli_rl.rewards import every_answer, score_journal
+
+slot = config.optimize.slots["trader"]
+journal = Journal("my-journal.sqlite")
+every_answer(episodes.rows[0].as_data(), slot.answers, slot.reward, slot.env, slot.means)
+scored, skipped = score_journal(journal, market, slot.reward, slot.env, slot.means, agent="trader")
+```
+
+What an answer means is a number from -1 to 1, or `keep`: for trading, the share of the worth to hold after the decision, and `keep` holds what was held before; for sentiment, its sign is the direction expected; for news tracking, anything but 0 is an alert, and `keep` is none. These words have a meaning, in any case: `long`, `up`, `bullish`, `positive`, `yes`, `alert`, `event` are 1; `flat`, `neutral`, `none`, `no`, `quiet` are 0; `short`, `down`, `bearish`, `negative` are -1; `hold` and `keep` are `keep`. `buy` and `sell` say nothing of how much, so a slot that answers them gives them a meaning. An answer that has no meaning is invalid: `invalid_answer` gives it -1 and every other reward 0. A decision in the journal is judged with its `position` as the share of the worth held before it (none is 0); after a rise it may be past 1, and past 10 it is refused as more likely a number of units.
+
+| Reward | What it is | Its settings |
+|---|---|---|
+| `pnl_net` | The change in the worth from the decision to a horizon later, as a share of the worth at the decision, holding the answer's share of it: the trade is sized at the last price known, filled at the next bar's close with slippage and a fee, and counted once its fill is known, and the worth is valued at the last price known, as the paper broker does. A decision whose order is not filled, or filled with no later price known, by the horizon would earn only its costs, so `pnl_net`, `drawdown_penalty` and `risk_adjusted` refuse it: give them a horizon longer than the wait for a fill (with daily bars, an order fills at the next close, and a horizon of `2d` judges one day of holding). So is a decision that keeps what it held, since every answer to it would differ only by its costs. | |
+| `drawdown_penalty` | Minus the largest fall of the worth from its highest so far, starting at the decision, over every close known up to a horizon later. | |
+| `turnover_penalty` | Minus the share of the worth traded. | |
+| `risk_adjusted` | `pnl_net` over how much the price moved on the way: the root of the sum of the squared moves from close to close, at least one basis point. | |
+| `outcome_match` | 1 when the answer's direction is the one the price took by the horizon, else 0. A move of `band_bps` or less either way is no move. | `horizon`, `band_bps` (10) |
+| `event_recall` | 1 for an alert that an event then confirms within the horizon, else 0. | `horizon`; `sources`, `move` or both |
+| `false_alarm` | -1 for an alert that no event confirms within the horizon, else 0. | as `event_recall` |
+| `lateness` | For an alert about an event already confirmed within the horizon before the decision: minus how long before, as a share of the horizon. A move is measured from the price known a horizon before. | as `event_recall` |
+| `invalid_answer` | -1 for an answer that has no meaning, else 0. | |
+
+An event is confirmed by an item about the asset from one of `sources`, or by a close that has moved by `move` (0.03 is 3%) or more from the price at the decision, whichever comes first. With no price known a horizon before, only an item can confirm an earlier event for `lateness`. A reward's `horizon` is its slot's `env.horizon` unless given, and may not be longer, since nothing later is kept; a horizon shorter than a bar sees no price become known, so `outcome_match` then finds no move. Columns made with one horizon and judged with another are refused. Bands and moves are compared exactly on the numbers as written: from 100 to 107 is a move of 0.07. The rewards of every answer to a sample of the made-up market's episodes are checked against a golden file, to within 1e-12, on Linux, macOS and Windows.
+
+## The pattern report
+
+The pattern report finds where a policy loses, so that the next round practises there more. It slices scored decisions by the market's regime at each decision, by asset, by six-hour stretch and day of the week (UTC), and by whether the agents disagreed, and lists a slice as losing when its mean reward is below 0 and below the rest's by `z` standard errors or more (Welch's test, 3 unless given), with at least `least` decisions in it (30). `weights()` gives each decision how much more often the next round samples it: `boost` (2) in a losing slice, 1 elsewhere.
+
+```python
+from milli_rl.patterns import report, rows_from_journal
+
+made = report(rows_from_journal(scored, journal, slot.means), market, overlap=24)
+print(made.text())  # the losing slices first, then every slice
+made.weights()
+```
+
+The regime is read from what was known at the decision and nothing later: the trend is the move over the last `lookback` bars (24), up, down or flat, and the volatility, the root of their mean squared move, is calm or volatile by whether it is at most the median of the volatilities of the report's earlier decisions on the asset; the first `history` decisions on an asset (10) have none. Decisions whose rewards run at the same time share prices, so `overlap` (how many run at once: the horizon over the step, such as 24 for a horizon of 24h and a step of 1h) widens the standard errors by its square root. Even so, a slice of overlapping decisions is a pointer to where to look, not a proof. A test plants a regime where a policy loses in a made-up market, scores a journal of its decisions over two hours (an `overlap` of 2) and requires the report to find it, and the same market without the plant to list no slice at all.
 
 ## The journal
 

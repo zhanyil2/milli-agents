@@ -24,8 +24,8 @@ def test_episodes_match_a_hand_worked_case():
     made = build(market(), "BTC", t("09:00"), t("14:00"), TWO_HOURS)
     first, second = made.rows
     # At 10:00 only A is known. An order then fills at B, which opened at 10:00 and closed
-    # at 110 at 11:00. Two hours on, at 12:00, an order fills at D: 120 at 13:00. The closes
-    # known in between are B's, C's and D's.
+    # at 110 at 11:00. The closes known in the two hours after are B's and C's. The data goes
+    # on past them: D opened at 12:00.
     assert first.as_data() == {
         "id": "BTC@2026-03-02T10:00:00Z",
         "at": "2026-03-02T10:00:00Z",
@@ -33,18 +33,17 @@ def test_episodes_match_a_hand_worked_case():
         "position": 0.0,
         "state": market().view(t("10:00")).state("BTC"),
         "later": {
+            "horizon": "2h",
+            "price": {"at": "2026-03-02T10:00:00Z", "close": 100.0},
             "entry": {"at": "2026-03-02T11:00:00Z", "close": 110.0},
-            "exit": {"at": "2026-03-02T13:00:00Z", "close": 120.0},
-            "closes": [
-                ["2026-03-02T11:00:00Z", 110.0],
-                ["2026-03-02T12:00:00Z", 105.0],
-                ["2026-03-02T13:00:00Z", 120.0],
-            ],
+            "closes": [["2026-03-02T11:00:00Z", 110.0], ["2026-03-02T12:00:00Z", 105.0]],
+            "items": [["2026-03-02T10:30:00Z", "wire", "n1"]],
+            "earlier": {"price": None, "closes": [["2026-03-02T10:00:00Z", 100.0]], "items": []},
         },
     }
     assert [bar["close"] for bar in first.state["bars"]] == [100.0] and first.state["items"] == []
     assert second.later["entry"] == {"at": "2026-03-02T12:00:00Z", "close": 105.0}
-    assert second.later["exit"] == {"at": "2026-03-02T14:00:00Z", "close": 90.0}
+    assert second.later["closes"] == [["2026-03-02T12:00:00Z", 105.0], ["2026-03-02T13:00:00Z", 120.0]]
     # At 09:00 nothing is known. At 12:00 and 13:00 a horizon later is 14:00 and 15:00, and
     # no bar opened then: the data ends first.
     assert [(moment, why[:16]) for moment, why in made.left_out] == [
@@ -60,6 +59,9 @@ def test_an_episode_s_state_is_what_was_known_then_and_its_later_prices_are_not(
         assert row.state == market().view(row.at).state("BTC", bars=24, items=10)
         assert all(utc(at) > row.at for at, _ in row.later["closes"])
         assert utc(row.later["entry"]["at"]) > row.at
+        assert all(utc(at) > row.at for at, _, _ in row.later["items"])
+        assert all(utc(at) <= row.at for at, _ in row.later["earlier"]["closes"])
+        assert utc(row.later["price"]["at"]) <= row.at
 
 
 def test_positions_are_drawn_the_same_way_on_every_system():
@@ -93,6 +95,7 @@ def test_episodes_are_written_one_way_with_a_line_that_says_how_they_were_made(t
             "bars_shown": 24,
             "items_shown": 10,
         },
+        "rewards": ["pnl_net"],
         "positions": [0.0, 1.0],
         "seed": 2,
         "market": market().digest(),
@@ -102,7 +105,7 @@ def test_episodes_are_written_one_way_with_a_line_that_says_how_they_were_made(t
     assert all(canon(row) == line for row, line in zip(rows, text.splitlines()[1:], strict=True))
 
 
-SAMPLE_EPISODES = "sha256:9aa64665eab1666243743b59df352ae6d44dd2df2b3fbc5ed8f275685afe92e6"
+SAMPLE_EPISODES = "sha256:8ee390b25ae0de09b28f02451a207fbb58cfc696a958b8a5d98ae0c5f5eee6a2"
 
 
 def sample_market() -> Market:
