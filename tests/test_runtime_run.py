@@ -82,6 +82,19 @@ def test_the_agents_decide_in_turn_and_each_is_shown_what_it_listens_to(tmp_path
     assert traded.seen == {"bars": 2, "items": ["n1"], "others": {"sentiment": "positive"}}
 
 
+def test_follow_follows_the_first_agent_it_listens_to_not_the_first_to_decide(tmp_path):
+    news = {"model": "rule:flat", "answers": ["quiet", "alert"]}
+    trader_ = {**TRADER, "listens_to": ["sentiment", "news"]}
+    config = loads(tmp_path, {"news": news, "sentiment": SENTIMENT, "trader": trader_})
+    made = Team(config, tmp_path).decide(market().view(t("11:00")), ("BTC",), PaperBroker(market()).account(t("11:00")))
+    assert [(d.agent, d.answer) for d, _, _ in made] == [
+        ("news", "quiet"),
+        ("sentiment", "positive"),
+        ("trader", "long"),
+    ]
+    assert list(made[2][0].seen["others"]) == ["sentiment", "news"]
+
+
 def test_an_asset_with_no_price_yet_is_not_decided_on_and_an_agent_keeps_to_its_assets(tmp_path):
     team = Team(loads(tmp_path, {"sentiment": {**SENTIMENT, "assets": ["ETH"]}, "trader": trader()}), tmp_path)
     account = PaperBroker(market()).account(t("09:30"))
@@ -102,10 +115,33 @@ def test_a_team_that_cannot_run_says_every_reason_before_it_starts(tmp_path):
         "agents.news.answers: is required to run: say what this agent may answer",
         "agents.trader.answers: is required to run: say what this agent may answer",
     ]
+    agents["news"]["model"] = "models/news.onnx"  # an ONNX file answers without answers only as the trader
+    with pytest.raises(RunError) as caught:
+        Team(loads(tmp_path, agents), tmp_path)
+    assert caught.value.problems[0] == "agents.news.answers: is required to run: say what this agent may answer"
+    agents["news"]["model"] = "rule:flat"
     agents["news"]["answers"] = agents["trader"]["answers"] = ["quiet", "alert"]
     with pytest.raises(RunError) as caught:
         Team(loads(tmp_path, agents), tmp_path)
     assert caught.value.problems == ["agents.sentiment.model: no folder models/sentiment beside the configuration"]
+
+
+def test_a_slot_s_kind_of_answer_fits_its_agent_s_role(tmp_path):
+    def slotted(agent, algo):
+        config = {"purpose": "Testing a team of agents", "agents": {"x": agent}, "data": {"market": MADE_UP}}
+        config["optimize"] = {"target": "local", "slots": {"x": {"algo": algo, "reward": [{"fn": "pnl_net"}]}}}
+        file = tmp_path / "c.yaml"
+        file.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+        with pytest.raises(RunError) as caught:
+            Team(load_config(file), tmp_path)
+        return caught.value.problems
+
+    assert slotted({"model": "m.onnx"}, "ppo") == [
+        "agents.x.role: a slot trained by ppo gives a share of the worth to hold: its agent is the trader"
+    ]
+    assert slotted({"model": "models/writer", "role": "trader"}, "grpo") == [
+        "agents.x.role: a slot trained by grpo writes text, and a trader answers with a position"
+    ]
 
 
 def test_a_policy_must_give_a_share_and_a_chooser_text(tmp_path):
@@ -161,6 +197,9 @@ def test_a_backtest_trades_as_worked_by_hand(tmp_path):
         pytest.approx((q3, 90, 0)),
     ]
     assert ran.worth == pytest.approx(cash + (q1 + q2 + q3) * 90)
+    # the share of the worth held before each decision, at the price known then
+    held = [d.position for d in journal.decisions()]
+    assert held == pytest.approx([0.0, 0.0, q1 * 105 / 1000, (q1 + q2) * 120 / worth])
     assert ran.worth == pytest.approx(1422.077922)
     assert (ran.moments, ran.decisions, ran.orders, ran.filled, ran.outcomes, ran.waiting) == (4, 4, 3, 3, 7, 0)
     returns = {o.decision: o.value["return"] for o in journal.outcomes(kind="return")}
@@ -241,7 +280,7 @@ def test_paper_as_of_a_past_day_decides_and_fills_as_the_backtest(tmp_path):
     assert papered_returns and all(held[(o.decision, o.name)] == o.value for o in papered_returns)
     assert by_paper.worth == by_test.worth and clock.now() == end
     assert len(told) == 48 and told[0].startswith(f"{start:%Y-%m-%dT%H:%M:%SZ}: 2 decisions")
-    assert by_paper.waiting > 0  # returns past the end are not known on paper yet
+    assert by_paper.waiting > 0 and by_test.waiting == 0  # a backtest pulls past the end; paper cannot
 
 
 def test_paper_waits_for_each_moment_and_starts_a_journal_of_its_own(tmp_path):
