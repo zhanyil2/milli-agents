@@ -9,8 +9,9 @@ holds a share without bound). The arithmetic is division, subtraction and compar
 which give the same bits on every system.
 
 `VERSION` names this definition, for a saved policy to record the one it learned on so that one
-learned on another can be refused rather than run on numbers it never saw. Nothing checks it
-yet: an ONNX file carries no version, and is run as it is.
+learned on another is refused rather than run on numbers it never saw: the trainers write it into
+`policy.json` and refuse to load a policy without it or with another (step RL-6). An ONNX file
+carries no version yet, and the runtime runs it as it is.
 """
 
 from __future__ import annotations
