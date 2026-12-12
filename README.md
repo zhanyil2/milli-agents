@@ -107,14 +107,20 @@ config:
   flowchart:
     wrappingWidth: 260
 ---
-flowchart LR
-    F(["📄 milli-agents.yaml"]) --> W("① How it is written<br/>broken YAML, a name<br/>given twice") --> S("② Each setting<br/>on its own") --> X("③ Rules across<br/>settings") --> V(["✓ Valid"])
+flowchart TB
+    F(["📄 milli-agents.yaml"]) --> CHECK
+    subgraph CHECK["milli-agents check"]
+        direction LR
+        W("① How it is written<br/>broken YAML, a name<br/>given twice") --> S("② Each setting<br/>on its own") --> X("③ Rules across<br/>settings")
+    end
+    CHECK --> V(["✓ Valid"])
     classDef step fill:#0969da14,stroke:#0969da,stroke-width:1.5px,rx:10,ry:10
     classDef file fill:#8b949e14,stroke:#8b949e,stroke-width:1.5px
     classDef done fill:#1a7f37,stroke:#1a7f37,color:#ffffff
     class W,S,X step
     class F file
     class V done
+    style CHECK fill:#0969da0a,stroke:#0969da80,rx:16,ry:16
     linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
@@ -367,8 +373,8 @@ config:
   flowchart:
     wrappingWidth: 260
 ---
-flowchart TB
-    D("🗳️ A decision<br/>time · agent · answer") --> R("📈 return<br/>from prices") & F("🧾 fill<br/>from a broker") & L("🏷️ label<br/>from labels") & E("📰 event<br/>from items or moves")
+flowchart LR
+    D("🗳️ A decision<br/>time · agent · answer") --> R("📈 return · from prices") & F("🧾 fill · from a broker") & L("🏷️ label · from labels") & E("📰 event · from items or moves")
     classDef dec fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
     classDef box fill:#5a5fd614,stroke:#5a5fd6,stroke-width:1.5px,rx:10,ry:10
     class D dec
