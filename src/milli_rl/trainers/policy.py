@@ -18,10 +18,13 @@ time, at least 64 steps and at most 2048, so that the weights change between two
 The weights are written as safetensors with the settings they need (`policy.json`), and read
 back by building the same network and loading them: nothing is pickled. For SAC they include
 the entropy coefficient it learns (`sac.log_ent_coef`), so that a round goes on from its parent's.
+The policy is also written as `policy.onnx`, for the agent runtime to run (`Policy.export`): it
+computes what `decider` acts on, the deterministic share clipped to -1 to 1.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import random
 from collections.abc import Sequence
@@ -29,9 +32,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..features import MOST_HELD, vector
 from ..features import VERSION as FEATURES
 from ..features import size as size_of
-from ..features import vector
 from ..scoring import Stretch, kept_share, sequential, step_rewards
 from . import TrainingError, need, pick_device
 
@@ -39,6 +42,15 @@ FORMAT = "milli-agents policy, version 1"
 REWARD_SCALE = 100.0  # the step rewards in percent of the starting cash
 CHECKS = 10
 ENTROPY = "sac.log_ent_coef"  # SAC's learned entropy coefficient, beside the network's weights
+ONNX_TOLERANCE = 1e-5  # how far policy.onnx may answer from the policy itself, in share
+ONNX_OPSET = 18  # written as IR 10: onnxruntime 1.18 and later, the agent runtime's floor; checked with 1.18 and 1.32
+
+
+def deterministic_share(model: Any, seen: Any) -> Any:
+    """The share a Stable-Baselines3 policy network holds for each row of `seen`, as `decider`
+    reads it: the deterministic action (what `predict(deterministic=True)` computes), clipped to
+    -1 to 1. What policy.onnx computes."""
+    return model._predict(seen, deterministic=True).clamp(-1.0, 1.0)
 
 
 def width(slot: Any) -> int:
@@ -93,6 +105,67 @@ class Policy:
             "reward_scale": REWARD_SCALE,
         }
         (folder / "policy.json").write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n", "utf-8")
+        self.export(folder / "policy.onnx")
+
+    def export(self, path: Path) -> None:
+        """The policy as the agent runtime runs it: an ONNX file whose input is a state's
+        `milli_rl.features.vector`, float32 [1, size], whose output is the share, [1, 1], and whose
+        metadata names the features' version (`features_version`). It is one file, no weights kept
+        apart, of opset `ONNX_OPSET`, and it is checked with onnxruntime against the policy itself
+        on a few made-up states, small and large: a file that cannot be written and checked, or
+        answers otherwise, is removed and the save refused."""
+        torch, np, onnxruntime = need(
+            "rl-policy", "torch", "numpy", "onnxruntime", "onnx", "onnxscript", what="a policy slot"
+        )[:3]
+        try:
+            off = self._exported(path, torch, np, onnxruntime)
+        except Exception as error:  # the exporter's, onnx's or onnxruntime's own errors
+            path.unlink(missing_ok=True)
+            raise TrainingError(
+                f"policy.onnx could not be written and checked: {type(error).__name__}: {error}"
+            ) from error
+        if not off <= ONNX_TOLERANCE:  # NaN is not
+            path.unlink()
+            raise TrainingError(f"policy.onnx does not answer as the policy does: by up to {off:.3g} in share")
+
+    def _exported(self, path: Path, torch: Any, np: Any, onnxruntime: Any) -> float:
+        """Writes policy.onnx; how far, at most, it answers from the policy on made-up states."""
+        network = copy.deepcopy(self.model.policy).to("cpu").eval()
+
+        class Shares(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.network = network
+
+            def forward(self, seen):
+                return deterministic_share(self.network, seen)
+
+        # A distribution checks its arguments with an operation ONNX lacks; the share needs no check.
+        validating = torch.distributions.Distribution._validate_args
+        torch.distributions.Distribution.set_default_validate_args(False)
+        try:
+            program = torch.onnx.export(
+                Shares().eval(),
+                (torch.zeros(1, self.size),),
+                dynamo=True,
+                opset_version=ONNX_OPSET,
+                verbose=False,
+                input_names=["features"],
+                output_names=["share"],
+            )
+        finally:
+            torch.distributions.Distribution.set_default_validate_args(validating)
+        program.model.metadata_props["features_version"] = str(FEATURES)
+        program.save(str(path), external_data=False)
+        seen = np.random.default_rng(0).normal(0.0, 0.02, (12, self.size)).astype(np.float32)
+        seen[:8, -1] = np.linspace(-1.0, 1.0, 8)  # the share held, from short to long
+        seen[8:, :-1] = np.array([[0.5], [-0.5], [0.5], [-0.5]], np.float32)  # and moves and shares as large as
+        seen[8:, -1] = [MOST_HELD, -MOST_HELD, -MOST_HELD, MOST_HELD]  # the features give, past the clip
+        session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        given = session.get_inputs()[0].name
+        got = np.array([np.asarray(session.run(None, {given: row[None, :]})[0]).reshape(-1)[0] for row in seen])
+        actions, _ = self.model.predict(seen, deterministic=True)
+        return float(np.max(np.abs(got - np.clip(np.asarray(actions, np.float64).reshape(-1), -1.0, 1.0))))
 
 
 def _spaces(size: int):

@@ -9,7 +9,8 @@
 Each trainer starts from a parent (the base model, or an earlier round's candidate), mixes in
 a share of earlier rounds' episodes or stretches (`replay_share`), lets a validation slice
 choose the checkpoint (the parent itself included, so a round never returns weights that do
-worse there than its parent), and writes the candidate as safetensors with no pickle. A
+worse there than its parent), and writes the candidate as safetensors with no pickle (a
+policy also as ONNX, which the agent runtime runs). A
 language-model slot also samples the episodes a pattern report marks as losing more often
 (`weights`). Each records the turnover and the spread of its answers on the validation slice,
 and the all-answers update and GRPO the share of their steps that had no gradient (None for
@@ -50,13 +51,16 @@ POLICY_ALGOS = ("ppo", "sac")
 ROLES = ("analyst", "trader")  # an agent's role in the agent runtime: the trader places the orders
 EXTRAS = {
     "rl-llm": ("torch", "transformers", "peft", "safetensors", "accelerate", "datasets", "trl"),
-    "rl-policy": ("torch", "stable_baselines3", "gymnasium", "safetensors"),
+    "rl-policy": ("torch", "stable_baselines3", "gymnasium", "safetensors", "onnx", "onnxscript", "onnxruntime"),
 }
 LIBRARIES = (  # as their packages are named: what a round's record lists the versions of
     "accelerate",
     "datasets",
     "gymnasium",
     "numpy",
+    "onnx",
+    "onnxruntime",
+    "onnxscript",
     "peft",
     "safetensors",
     "stable-baselines3",
@@ -239,6 +243,8 @@ def run_round(
     elif slot.algo in POLICY_ALGOS:
         from . import policy
 
+        # policy.onnx is written after training: a missing exporter is said before, not after.
+        need("rl-policy", "onnx", "onnxscript", "onnxruntime", what="a policy slot")
         model = policy.load(slot, parent, device=device, seed=seed)
         decide = policy.decider(model)
         trainer = policy

@@ -44,6 +44,9 @@ rl-policy = [
     "gymnasium>=1.4,<2",
     "numpy>=2.0,<3",
     "safetensors>=0.8,<1",
+    "onnx>=1.23.2,<2",  # policy.onnx, which the agent runtime runs; onnxscript is torch.onnx's exporter
+    "onnxscript>=0.7.2,<1",
+    "onnxruntime>=1.32,<2",  # to check policy.onnx answers as the policy does
 ]
 
 [project.scripts]

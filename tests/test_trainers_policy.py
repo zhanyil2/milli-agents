@@ -27,7 +27,21 @@ ENV = Env(step="1h", horizon="2h", bars_shown=3, fees_bps=5, slippage_bps=2)  # 
 
 
 def need_extra():
-    extras.need("rl-policy", "torch", "stable_baselines3", "gymnasium", "safetensors")
+    extras.need(
+        "rl-policy", "torch", "stable_baselines3", "gymnasium", "safetensors", "onnx", "onnxscript", "onnxruntime"
+    )
+
+
+def onnx_shares(path, cases, bars: int) -> list[float]:
+    """What the policy in the ONNX file at `path` answers, run as the agent runtime runs it: one
+    state at a time, shown `milli_rl.features.vector`, its first output the share."""
+    import numpy as np
+    import onnxruntime
+
+    session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    given = session.get_inputs()[0]
+    run = (session.run(None, {given.name: np.asarray([vector(s, p, bars)], np.float32)})[0] for s, p in cases)
+    return [float(np.asarray(out).reshape(-1)[0]) for out in run]
 
 
 def rising(hours: int = 240, by: float = 0.01) -> Market:
@@ -134,7 +148,7 @@ def test_a_policy_is_written_as_safetensors_and_loads_back_the_same(ppo_round):
     from milli_rl.trainers import policy
 
     candidate = ppo_round["folder"] / "round1" / "candidate"
-    assert sorted(p.name for p in candidate.iterdir()) == ["policy.json", "policy.safetensors"]
+    assert sorted(p.name for p in candidate.iterdir()) == ["policy.json", "policy.onnx", "policy.safetensors"]
     settings = json.loads((candidate / "policy.json").read_text("utf-8"))
     assert settings == {
         "algo": "ppo",
@@ -148,6 +162,91 @@ def test_a_policy_is_written_as_safetensors_and_loads_back_the_same(ppo_round):
     again = policy.load(ppo(), candidate, seed=11)
     cases = [(row.state, row.position) for row in ppo_round["rows"]]
     assert policy.decider(again)(cases) == [d.answer for d in ppo_round["round"].candidate["single"].decisions]
+
+
+def test_a_policy_is_exported_as_onnx_as_the_agent_runtime_runs_it(ppo_round, tmp_path, monkeypatch):
+    need_extra()
+    import onnx
+    import onnxruntime
+    import torch
+
+    from milli_rl.features import VERSION
+    from milli_rl.trainers import policy
+
+    candidate = ppo_round["folder"] / "round1" / "candidate"
+    exported = onnx.load(str(candidate / "policy.onnx"))
+    assert {m.key: m.value for m in exported.metadata_props} == {"features_version": str(VERSION)}
+    # Opset 18 and IR 10 at most: what the oldest onnxruntime the agent runtime allows (1.18) reads.
+    assert [(o.domain, o.version) for o in exported.opset_import] == [("", 18)] and exported.ir_version <= 10
+    assert not [
+        p for p in candidate.iterdir() if p.suffix not in (".json", ".onnx", ".safetensors")
+    ]  # no external data
+    session = onnxruntime.InferenceSession(str(candidate / "policy.onnx"), providers=["CPUExecutionProvider"])
+    (given,), (gives,) = session.get_inputs(), session.get_outputs()
+    assert (given.type, given.shape, gives.type, gives.shape) == ("tensor(float)", [1, 3], "tensor(float)", [1, 1])
+    # It answers what scoring scored: the decider's deterministic share, clipped to -1..1. The
+    # trained candidate is long nearly everywhere, so new policies of both kinds are checked too.
+    rows = ppo_round["rows"]
+    cases = [(row.state, row.position) for row in rows] + [
+        (row.state, held) for row in rows[:6] for held in (-1.3, 0.37)
+    ]
+    trained = policy.load(ppo(), candidate, seed=11)
+    assert onnx_shares(candidate / "policy.onnx", cases, 3) == pytest.approx(policy.decider(trained)(cases), abs=1e-6)
+    # The round records the exporter's libraries.
+    assert {"onnx", "onnxruntime", "onnxscript", "torch"} <= set(ppo_round["round"].record["libraries"])
+    for make in (ppo, sac):
+        new = policy.load(make(), None, seed=5)
+        monkeypatch.setattr(torch.distributions.Distribution, "_validate_args", True)
+        new.save(tmp_path / make.__name__)
+        assert torch.distributions.Distribution._validate_args is True  # turned off for the export only
+        shares = onnx_shares(tmp_path / make.__name__ / "policy.onnx", cases, 3)
+        assert shares == pytest.approx(policy.decider(new)(cases), abs=1e-6)
+        # Shares that differ and sit at no bound, so that the numbers themselves are compared.
+        assert len({round(s, 4) for s in shares}) >= 3 and max(abs(s) for s in shares) < 0.99
+
+
+def test_a_policy_whose_onnx_answers_otherwise_is_not_written(tmp_path, monkeypatch):
+    need_extra()
+    from milli_rl.trainers import TrainingError, policy
+
+    new = policy.load(ppo(), None, seed=5)
+    share = policy.deterministic_share
+    monkeypatch.setattr(policy, "deterministic_share", lambda model, seen: share(model, seen) * 0.5)
+    with pytest.raises(TrainingError, match="policy.onnx does not answer as the policy does: by up to "):
+        new.save(tmp_path / "half")
+    assert not (tmp_path / "half" / "policy.onnx").exists()
+    # Nor one that onnxruntime cannot run.
+    import onnxruntime
+
+    def refused(*args, **kwargs):
+        raise RuntimeError("no session")
+
+    monkeypatch.setattr(policy, "deterministic_share", share)
+    monkeypatch.setattr(onnxruntime, "InferenceSession", refused)
+    with pytest.raises(TrainingError, match="policy.onnx could not be written and checked: RuntimeError: no session"):
+        new.save(tmp_path / "unrun")
+    assert not (tmp_path / "unrun" / "policy.onnx").exists()
+
+
+def test_a_policy_round_without_the_exporter_stops_before_training(ppo_round, tmp_path, monkeypatch):
+    import sys
+
+    from milli_rl.trainers import TrainingError, run_round
+
+    made = ppo_round["made"]
+    monkeypatch.setitem(sys.modules, "onnxscript", None)  # as if it were not installed
+    with pytest.raises(TrainingError, match=r"a policy slot needs the rl-policy extra \(onnxscript is not installed\)"):
+        run_round(
+            ppo(),
+            tmp_path / "round",
+            train=[stretch(made, 2, 150)],
+            validation=stretch(made, 152, 190),
+            scoring_rows=ppo_round["rows"],
+            scoring=stretch(made, 200, 230),
+            seed=3,
+            accounts=3,
+        )
+    assert not (tmp_path / "round" / "candidate").exists()
 
 
 def test_a_parent_of_another_algorithm_or_network_is_refused(ppo_round):
