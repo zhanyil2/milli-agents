@@ -383,9 +383,10 @@ def test_a_series_or_a_paper_run_of_another_slot_is_refused(learned, tmp_path, c
     shutil.copytree(tmp_path / "series" / "trader", tmp_path / "other")
     said = json.loads((tmp_path / "other" / "series.json").read_text(encoding="utf-8"))
     (tmp_path / "other" / "series.json").write_text(json.dumps({**said, "slot": "analyst"}), encoding="utf-8")
-    assert main(["paper", str(learned), "--candidate", "1", "--series", str(tmp_path / "other")]) == 2
+    once = ["--as-of", after_window(tmp_path), "--for", "1d"]  # replayed, so a missing refusal ends fast
+    assert main(["paper", str(learned), "--candidate", "1", "--series", str(tmp_path / "other"), *once]) == 2
     assert "is the series of the slot analyst, not of trader" in capsys.readouterr().err
-    assert main(["paper", str(learned), "--slot", "trader"]) == 2
+    assert main(["paper", str(learned), "--slot", "trader", *once]) == 2
     assert "give --candidate with them" in capsys.readouterr().err
     two_days_on_paper(learned, tmp_path, capsys)
     path = tmp_path / "series" / "trader" / "paper.json"
