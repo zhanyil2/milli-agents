@@ -603,3 +603,10 @@ def test_an_own_code_artifact_given_and_written_both_is_refused(tmp_path, capsys
     assert both != FLAT
     assert main(["rounds", str(own(tmp_path, both))]) == 1
     assert "give one artifact" in capsys.readouterr().out
+
+
+def test_an_own_code_share_too_long_to_print_stops_the_round_in_words(tmp_path, capsys):
+    huge = EXAMPLE.replace('        return self.table["best"]', '        return 10**5000 or self.table["best"]')
+    assert huge != EXAMPLE
+    assert main(["rounds", str(own(tmp_path, huge))]) == 1
+    assert "answered an integer of 16610 bits, which is not text" in capsys.readouterr().out

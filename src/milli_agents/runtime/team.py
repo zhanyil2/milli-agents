@@ -77,6 +77,14 @@ def runnable(config: Config) -> list[str]:
     return problems
 
 
+def said_of(answer: Any) -> str:
+    """An answer as words for a message: an integer too long to print (Python refuses past 4300
+    digits) is described, not printed."""
+    if isinstance(answer, numbers.Integral) and not isinstance(answer, bool) and abs(answer) >= 10**30:
+        return f"an integer of {answer.bit_length()} bits"
+    return repr(answer)
+
+
 class Team:
     """The agents of `config`, with their models loaded from the configuration's `folder`.
     `models` names, for an agent, another model to run than its own (a candidate on paper, or a
@@ -203,7 +211,7 @@ class Team:
         it, so "long, then flat" means nothing."""
         if member.answers is not None or member.writes:
             if not isinstance(answer, str):
-                raise ModelError(f"{member.name} answered {answer!r}, which is not text")
+                raise ModelError(f"{member.name} answered {said_of(answer)}, which is not text")
             return meaning_of(answer, member.means)
         if isinstance(answer, numbers.Integral) and not isinstance(answer, bool):
             share = -1 <= answer <= 1  # as an integer: float() of a huge one overflows
@@ -211,6 +219,6 @@ class Team:
             share = not isinstance(answer, bool) and isinstance(answer, numbers.Real) and -1 <= float(answer) <= 1
         if not share:
             raise ModelError(
-                f"{member.name} gave {answer!r}: a policy gives the share of the worth to hold, from -1 to 1"
+                f"{member.name} gave {said_of(answer)}: a policy gives the share of the worth to hold, from -1 to 1"
             )
         return float(answer)

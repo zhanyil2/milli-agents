@@ -210,12 +210,13 @@ def test_a_policy_must_give_a_share_and_a_chooser_text(tmp_path):
         def answer(self, ask):
             return self.value
 
-    huge = 10**400  # past any float: refused as a share, not an OverflowError
+    huge = 10**5000  # past any float, and too long to print: refused as a share, said in words
     cases = [
         (1.5, "gave 1.5: a policy gives the share"),
         (True, "gave True"),
         ("long", "gave 'long'"),
-        (huge, "gave 1000"),
+        (huge, "gave an integer of 16610 bits"),
+        (-(10**400), "gave an integer of 1329 bits"),
     ]
     for value, said in cases:
         team = Team(loads(tmp_path, {"trader": trader()}), tmp_path, load=lambda *a, value=value, **k: Gives(value))

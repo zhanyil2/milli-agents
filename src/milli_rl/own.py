@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from milli_agents.market import Market, MarketError
+from milli_agents.runtime.team import said_of
 
 from .env import ReplayEnv
 from .rewards import Judged, meaning_of, total
@@ -168,7 +169,7 @@ def decider(
     def read(answer: Any) -> Any:
         if answers is not None:
             if not isinstance(answer, str):
-                raise OwnCodeError(f"the own code's act for {what} answered {answer!r}, which is not text")
+                raise OwnCodeError(f"the own code's act for {what} answered {said_of(answer)}, which is not text")
             return answer
         if isinstance(answer, numbers.Integral) and not isinstance(answer, bool):
             share_ok = -1 <= answer <= 1  # as an integer: float() of a huge one overflows
@@ -177,7 +178,7 @@ def decider(
         else:
             share_ok = False
         if not share_ok:
-            raise OwnCodeError(f"the own code's act for {what} gave {answer!r}: a share from -1 to 1 is given")
+            raise OwnCodeError(f"the own code's act for {what} gave {said_of(answer)}: a share from -1 to 1 is given")
         return float(answer)
 
     def decide(cases):
