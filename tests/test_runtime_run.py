@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import extras
 import pytest
 import yaml
 from hand_market import ITEMS, bars, market, t
@@ -766,7 +767,9 @@ def test_states_show_every_bar_the_agents_ask_for_whatever_the_bar(tmp_path):
 
 
 def test_a_share_of_another_kind_of_number_is_kept_as_a_plain_number(tmp_path):
-    numpy = pytest.importorskip("numpy")
+    extras.need("run-onnx", "numpy")
+    import numpy
+
     config = loads(tmp_path, {"trader": trader()})
     team = Team(config, tmp_path)
     team.members[0].answers = None

@@ -8,8 +8,8 @@ version = "0.1.0"
 description = "A framework for multi-agent trading systems whose models learn by reinforcement learning in rounds"
 readme = "README.md"
 requires-python = ">=3.11"
-# Both have wheels for macOS arm64, Windows x64 and Linux x64. Heavy libraries
-# come later as extras (rl-llm, rl-policy, aws, azure, gcp), never here.
+# Both have wheels for macOS arm64, Windows x64 and Linux x64. Heavy libraries are
+# extras (run-onnx, run-llm, rl-llm, rl-policy; aws, azure, gcp later), never here.
 dependencies = [
     "pydantic>=2.7,<3",
     "PyYAML>=6.0.1,<7",
@@ -24,9 +24,11 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
-# What agents' models need at run time; rules and an outside LLM need neither.
-run-onnx = ["onnxruntime>=1.18", "numpy>=1.26"]
-run-llm = ["torch>=2.3", "transformers>=4.45", "peft>=0.12", "safetensors>=0.4"]
+# What agents' models need at run time; rules and an outside LLM need neither. The upper
+# bounds stop at the next major version, as the trainers' do. onnxruntime 1.18 is the first to
+# read the IR version 10 files the trainers write.
+run-onnx = ["onnxruntime>=1.18,<2", "numpy>=1.26,<3"]
+run-llm = ["torch>=2.3,<3", "transformers>=4.45,<6", "peft>=0.12,<1", "safetensors>=0.4,<1"]
 # The trainers (milli_rl.trainers). Lower bounds are the versions RL-6 was tested with (on
 # Python 3.12), each of which has wheels for 3.11 to 3.13 on all three systems, but numpy's:
 # its 2.5 has none for 3.11, so its bound is the oldest numpy 2 (untested). The upper bounds

@@ -65,8 +65,9 @@ jobs:
         shell: bash
         env:
           SET: ${{ matrix.set }}
-          # In the job with the extras, a trainer test whose extra will not import fails, not skips.
-          MILLI_EXTRAS: ${{ matrix.set == 'rl' && 'required' || '' }}
+          # In the two jobs with extras, a test that needs an extra the job installs fails if it
+          # will not import, instead of skipping (tests/extras.py).
+          MILLI_EXTRAS: ${{ matrix.set == 'rl' && 'required' || matrix.set == 'runtime' && 'run-onnx,run-llm' || '' }}
         run: |
           if [ "$SET" = "portability" ]; then
             python -m pytest -m portability

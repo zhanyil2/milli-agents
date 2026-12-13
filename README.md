@@ -38,7 +38,7 @@ flowchart TB
     end
     subgraph LEARN["④ Learn in rounds ↻"]
         direction LR
-        T("🧠 Trainer<br/>losing slices sampled more") --> G("🚦 Gate<br/>compare · paper · release")
+        T("🧠 Trainer<br/>all-answers · GRPO<br/>PPO · SAC") --> G("🚦 Gate<br/>compare · paper · release")
     end
     KNOW ==> ACT ==> JUDGE ==> LEARN
     %% One colour per stage. Solid = built; a class ending in p (dashed) = planned.
@@ -89,7 +89,7 @@ python -m pip install ".[run-onnx]"   # an agent whose model is an .onnx file (o
 python -m pip install ".[run-llm]"    # an agent whose model is a folder of weights or an adapter (torch, transformers, peft)
 ```
 
-The trainers need an extra: `rl-llm` for a language-model slot (`all_answers`, `grpo`) and `rl-policy` for a policy slot (`ppo`, `sac`). Both bring torch; without a GPU, its CPU wheel is a quarter of the size:
+The trainers need an extra: `rl-llm` for a language-model slot (`all_answers`, `grpo`) and `rl-policy` for a policy slot (`ppo`, `sac`). Both bring torch, as `run-llm` does; without a GPU, its CPU wheel is a quarter of the size:
 
 ```bash
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -493,6 +493,8 @@ second = run_round(
 )
 ```
 
+To run a language-model candidate as an agent's model, give `base` as the absolute folder the base model was downloaded to. The adapter records `base` as given, and the runtime loads only a base that is a folder, reading a relative one from the adapter's folder: a candidate trained from a Hub name, as above, is refused until its `adapter_config.json` names the folder.
+
 | Trainer | Slot | How it learns |
 |---|---|---|
 | `all_answers` | A language model with a fixed set of answers (the default for one) | Every answer's reward is known for a one-decision episode, so nothing is sampled. Each step reads the model's next-token scores at the last position of each prompt only, takes each answer's first token as the answer (answers that start with the same token are refused), and moves the model's choice among the answers by each answer's advantage: its reward less the mean of that episode's answers, over the batch's standard deviation. `update: advantage` (the default) moves each answer's log-probability by its advantage; `update: expected` raises the expected reward over the answers, as spike RL-S1 did, which barely moves a model already sure of one answer. A second term keeps the model's probability on the allowed answers. LoRA on every linear layer. |
@@ -599,6 +601,6 @@ ruff check . && ruff format --check .
 
 The README's figures are drawn from the code and the tests' own markets by `python docs/figures/make_figures.py`, and a test fails when a file differs from what it draws.
 
-CI runs the full suite on Linux for every pull request, and the tests marked `portability` on macOS and Windows. Today every test has the mark. The trainers' tests skip without their extras, so one more Linux job installs `rl-llm` and `rl-policy` (with torch's CPU wheel) and runs them; there, an extra that will not import fails the run. CI installs the package as a wheel, not in place, so a file missing from the package fails there.
+CI runs the full suite on Linux for every pull request, and the tests marked `portability` on macOS and Windows. Today every test has the mark. Tests that need an extra skip without it, so two more Linux jobs install extras, with torch's CPU wheel: one `run-onnx` and `run-llm` for the agent runtime's models, the other `rl-llm` and `rl-policy` for the trainers. There, a test that needs an extra the job installs fails if it will not import, instead of skipping (`MILLI_EXTRAS`). CI installs the package as a wheel, not in place, so a file missing from the package fails there.
 
 Rules that keep the code portable: paths through `pathlib`, text read and written as UTF-8, no shell commands, no POSIX-only calls, and heavy libraries only as extras.

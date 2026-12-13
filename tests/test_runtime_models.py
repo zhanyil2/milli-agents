@@ -13,6 +13,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import extras
 import pytest
 from hand_market import market, t
 
@@ -24,6 +25,7 @@ pytestmark = pytest.mark.portability
 LFS = ("long", "flat", "short")
 SENTIMENT = ("negative", "neutral", "positive")
 KEY = "sk-test-0123456789abcdef"
+ALSO_ONNX = " and onnx, which these tests build their files with"  # run-onnx does not bring onnx
 
 
 def ask(clock="13:00", bars=3, answers=LFS, others=None, meant=None, position=None, agent="trader", means=None):
@@ -336,8 +338,8 @@ def test_own_code_loads_its_artifact_and_acts(tmp_path):
 
 
 def _onnx(path: Path, weights: list[list[float]], bias: list[float], features: str | None = "1") -> Path:
-    onnx = pytest.importorskip("onnx")
-    pytest.importorskip("onnxruntime")
+    extras.need("run-onnx", "onnxruntime", "onnx", also=ALSO_ONNX)
+    import onnx
     from onnx import TensorProto, helper
 
     rows, cols = len(weights), len(weights[0])
@@ -412,8 +414,9 @@ def test_an_onnx_policy_whose_version_is_given_twice_or_whose_metadata_is_not_te
 def test_the_readme_s_way_to_add_the_version_keeps_the_file_s_other_metadata(tmp_path):
     import re
 
-    onnx = pytest.importorskip("onnx")  # skips without the extras
-    pytest.importorskip("onnxruntime")
+    extras.need("run-onnx", "onnxruntime", "onnx", also=ALSO_ONNX)
+    import onnx
+
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     (code,) = re.findall(r"`(m = onnx\.load\(path\);[^`]*)`", readme)
     path = _with_metadata(_onnx(tmp_path / "own.onnx", [[0.0], [10.0], [0.0]], [0.0]), [(b"author", b"me")])
@@ -436,6 +439,45 @@ def test_an_onnx_policy_is_shown_the_features_and_gives_a_share_or_an_answer(tmp
     assert picker.answer(ask()) == "short"  # the third score is the highest
 
 
+def test_a_policy_the_trainers_write_runs_as_they_scored_it(tmp_path):
+    # RL-6 writes policy.onnx beside policy.safetensors. Run as an agent's model, it must answer
+    # what milli_rl.trainers.policy.decider answers (what a round scored) on the same states and
+    # positions, as closely as the trainers check the file themselves: the runtime and the
+    # trainers agree on the features (positions past 10 clipped), their version and the output.
+    extras.need(
+        "rl-policy", "torch", "stable_baselines3", "gymnasium", "safetensors", "onnx", "onnxscript", "onnxruntime"
+    )
+    from datetime import timedelta
+
+    from milli_agents.config import Env, Ppo, Reward, Sac
+    from milli_agents.journal import utc
+    from milli_agents.market import Market
+    from milli_agents.sources import Bar
+    from milli_rl.trainers import policy
+
+    hour, start = timedelta(hours=1), utc("2026-01-05T00:00:00Z")
+    closes, price = [], 100.0
+    for n in range(60):  # moves of different sizes, up and down
+        price *= 1 + 0.004 * ((n * 7) % 11 - 5)
+        closes.append(price)
+    made = Market([Bar("AAA", start + (n + 1) * hour, c, start=start + n * hour) for n, c in enumerate(closes)])
+    cases = [
+        (made.view(start + (n + 1) * hour).state("AAA", bars=3), held)
+        for n in range(0, 52, 4)
+        for held in (-12.0, -1.0, -0.4, 0.0, 0.3, 1.0, 4.0, 12.0)
+    ]
+    env = Env(step="1h", horizon="2h", bars_shown=3, fees_bps=5, slippage_bps=2)
+    for make, algo in ((Ppo, "ppo"), (Sac, "sac")):
+        slot = make(algo=algo, reward=[Reward(fn="pnl_net")], env=env, params={"net_arch": [16, 16]})
+        written = policy.load(slot, None, seed=5)
+        written.save(tmp_path / algo)
+        scored = policy.decider(written)(cases)
+        run = load_model(f"{algo}/policy.onnx", tmp_path, "trader", bars=3)
+        answered = [run.answer(Ask("trader", state, None, position=held)) for state, held in cases]
+        assert answered == pytest.approx(scored, abs=policy.ONNX_TOLERANCE), algo
+        assert len({round(share, 4) for share in answered}) >= 3, algo  # the numbers themselves are compared
+
+
 def test_an_onnx_file_of_the_wrong_shape_is_refused(tmp_path):
     _onnx(tmp_path / "two.onnx", [[1.0, 1.0]] * 3, [0.0, 0.0])
     with pytest.raises(ModelError, match="gives 2 numbers: a policy gives 1, and an agent with 3 answers 3"):
@@ -453,8 +495,9 @@ TEMPLATE = "{% for m in messages %}{{ m['content'] }}\n{% endfor %}{% if add_gen
 
 def _tiny(folder: Path, template: str | None = TEMPLATE, start: bool = False) -> Path:
     """A tiny model and its word tokenizer; with `start`, one that starts every text with <s>."""
-    torch = pytest.importorskip("torch")
-    transformers = pytest.importorskip("transformers")
+    extras.need("run-llm", "torch", "transformers", "peft", "safetensors")
+    import torch
+    import transformers
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
     vocab = WORDS + (["<s>"] if start else [])
@@ -566,7 +609,8 @@ def test_a_changed_weight_is_a_new_version(tmp_path):
 
 
 def test_an_adapter_runs_on_its_base(tmp_path):
-    peft = pytest.importorskip("peft")
+    extras.need("run-llm", "torch", "transformers", "peft", "safetensors")
+    import peft
     import transformers
 
     base = _tiny(tmp_path / "base")
@@ -681,10 +725,34 @@ def test_an_answer_that_is_not_http_is_unanswered_not_a_crash():
     listener.listen(1)
 
     def garbage():
+        # The whole request is read before the answer, and the server waits for the client to
+        # hang up before it closes: closing with bytes unread sends a reset instead, and Windows
+        # then drops the answer the client has not read yet (ConnectionResetError).
         connection, _ = listener.accept()
         with connection:
-            connection.recv(65536)
+            connection.settimeout(10)
+            asked = b""
+            while b"\r\n\r\n" not in asked:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    return
+                asked += chunk
+            head, _, body = asked.partition(b"\r\n\r\n")
+            lengths = (
+                int(line.split(b":", 1)[1])
+                for line in head.split(b"\r\n")
+                if line.lower().startswith(b"content-length:")
+            )
+            size = next(lengths, 0)
+            while len(body) < size:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    return
+                body += chunk
             connection.sendall(b"garbage\r\n\r\n")
+            connection.shutdown(socket.SHUT_WR)
+            while connection.recv(65536):
+                pass
 
     threading.Thread(target=garbage, daemon=True).start()
     try:
@@ -711,7 +779,9 @@ def test_own_code_is_loaded_as_an_import_would_load_it(tmp_path):
 
 
 def test_an_onnx_version_covers_the_weights_it_keeps_apart_and_not_its_name(tmp_path):
-    onnx = pytest.importorskip("onnx")
+    extras.need("run-onnx", "onnxruntime", "onnx", also=ALSO_ONNX)
+    import onnx
+
     versions = []
     for n, weight in enumerate((1.0, -1.0)):
         folder = tmp_path / f"p{n}"
@@ -748,7 +818,9 @@ def _apart(onnx, folder: Path, weight: float, name: str, location: str) -> None:
 
 
 def test_an_onnx_version_takes_the_files_its_tensors_name_however_deep_and_no_others(tmp_path):
-    onnx = pytest.importorskip("onnx")
+    extras.need("run-onnx", "onnxruntime", "onnx", also=ALSO_ONNX)
+    import onnx
+
     _apart(onnx, tmp_path / "a", 1.0, "m.onnx", "weights/v1/p.data")
     _apart(onnx, tmp_path / "b", -1.0, "m.onnx", "weights/v1/p.data")
     deep = [load_model(f"{n}/m.onnx", tmp_path, "trader", bars=3).version for n in "ab"]
@@ -769,7 +841,8 @@ def test_hidden_files_beside_weights_are_not_part_of_their_version(tmp_path):
 
 
 def test_an_adapter_s_relative_base_is_read_beside_the_adapter_only(tmp_path, monkeypatch):
-    peft = pytest.importorskip("peft")
+    extras.need("run-llm", "torch", "transformers", "peft", "safetensors")
+    import peft
     import transformers
 
     base = _tiny(tmp_path / "base")
@@ -789,7 +862,7 @@ def test_an_adapter_s_relative_base_is_read_beside_the_adapter_only(tmp_path, mo
 
 
 def test_an_onnx_or_weights_model_that_fails_stops_the_run_as_a_model_error(tmp_path):
-    pytest.importorskip("onnxruntime")
+    extras.need("run-onnx", "onnxruntime", "onnx", also=ALSO_ONNX)
     _onnx(tmp_path / "p.onnx", [[0.0], [1.0], [0.0]], [0.0])
     policy = load_model("p.onnx", tmp_path, "trader", bars=3)
 
