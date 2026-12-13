@@ -9,11 +9,11 @@
   <img alt="Python 3.11 to 3.13: CI runs 3.11 and 3.13 on Linux, 3.12 on macOS and Windows" src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab">
   <img alt="Runs on macOS, Windows and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-555555">
   <img alt="Depends on pydantic and PyYAML only" src="https://img.shields.io/badge/depends%20on-pydantic%20%C2%B7%20PyYAML-555555">
-  <img alt="Built: steps RL-1 to RL-4 and RL-6 of the plan" src="https://img.shields.io/badge/built-RL--1%20to%20RL--4%2C%20RL--6-2ea44f">
+  <img alt="Built: steps RL-1 to RL-6 of the plan" src="https://img.shields.io/badge/built-RL--1%20to%20RL--6-2ea44f">
 </p>
 
 > [!NOTE]
-> **Status: steps RL-1 to RL-4 and RL-6 of the plan are built.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, the trainers of a round, and a command line for the first parts. A round can be trained from Python; nothing runs rounds one after another or gates a release yet, and nothing trades for real. The repository is private and not published; no licence has been chosen.
+> **Status: steps RL-1 to RL-6 of the plan are built.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, the agent runtime that runs a team in a backtest or on paper, the trainers of a round, and a command line. A round is trained from Python; nothing runs rounds one after another or gates a release yet, and nothing trades for real. The repository is public; the package is not published and no licence has been chosen.
 
 ## How it fits together
 
@@ -38,19 +38,17 @@ flowchart TB
     end
     subgraph LEARN["④ Learn in rounds ↻"]
         direction LR
-        T("🧠 Trainer<br/>losing slices sampled more") --> G("🚦 Gate<br/>compare · paper · release")
+        T("🧠 Trainer<br/>all-answers · GRPO<br/>PPO · SAC") --> G("🚦 Gate<br/>compare · paper · release")
     end
     KNOW ==> ACT ==> JUDGE ==> LEARN
     %% One colour per stage. Solid = built; a class ending in p (dashed) = planned.
     classDef s1 fill:#0969da,stroke:#0969da,color:#ffffff,rx:10,ry:10
     classDef s2 fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
-    classDef s2p fill:#5a5fd61a,stroke:#5a5fd6,stroke-width:2px,stroke-dasharray:6 4,rx:10,ry:10
     classDef s3 fill:#7d4fd9,stroke:#7d4fd9,color:#ffffff,rx:10,ry:10
     classDef s4 fill:#a03fc8,stroke:#a03fc8,color:#ffffff,rx:10,ry:10
     classDef s4p fill:#a03fc81a,stroke:#a03fc8,stroke-width:2px,stroke-dasharray:6 4,rx:10,ry:10
     class D,M s1
-    class J s2
-    class A s2p
+    class A,J s2
     class R,P s3
     class T s4
     class G s4p
@@ -61,7 +59,7 @@ flowchart TB
     linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
-One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned (agents in RL-5, the gate in RL-7). Once rounds are built, each will start from the best model so far and practise most where the last one lost.
+One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned (the gate in RL-7). Once rounds are built, each will start from the best model so far and practise most where the last one lost.
 
 | Step | What it adds | |
 |---|---|---|
@@ -70,11 +68,11 @@ One round, top to bottom. **Solid** boxes are built and **dashed** ones are plan
 | RL-2a | Data adapters, each stating the terms it relies on | ✅ built |
 | RL-3 | The replayed market, the paper broker, the environment and one-decision episodes | ✅ built |
 | RL-4 | The reward library and the pattern report | ✅ built |
-| RL-5 | The agent runtime: roles, model slots, backtest and paper | can start |
+| RL-5 | The agent runtime: roles, model slots, backtest and paper | ✅ built |
 | RL-6 | The trainers: the all-answers update, GRPO, PPO and SAC | ✅ built |
-| RL-7 | The round controller and its gate | planned |
+| RL-7 | The round controller and its gate | can start |
 
-**Contents:** [Install](#install) · [Commands](#commands) · [The configuration](#the-configuration) · [Data](#data) · [The replayed market](#the-replayed-market) · [Rewards](#rewards) · [The pattern report](#the-pattern-report) · [Training a round](#training-a-round) · [The journal](#the-journal) · [Development](#development)
+**Contents:** [Install](#install) · [Commands](#commands) · [The configuration](#the-configuration) · [Data](#data) · [The replayed market](#the-replayed-market) · [Running agents](#running-agents) · [Rewards](#rewards) · [The pattern report](#the-pattern-report) · [Training a round](#training-a-round) · [The journal](#the-journal) · [Development](#development)
 
 ## Install
 
@@ -84,7 +82,14 @@ Python 3.11 or later.
 python -m pip install .
 ```
 
-The trainers need an extra: `rl-llm` for a language-model slot (`all_answers`, `grpo`) and `rl-policy` for a policy slot (`ppo`, `sac`). Both bring torch; without a GPU, its CPU wheel is a quarter of the size:
+Agents whose models are rules or an outside LLM need nothing more. The others need an extra:
+
+```bash
+python -m pip install ".[run-onnx]"   # an agent whose model is an .onnx file (onnxruntime, numpy)
+python -m pip install ".[run-llm]"    # an agent whose model is a folder of weights or an adapter (torch, transformers, peft)
+```
+
+The trainers need an extra: `rl-llm` for a language-model slot (`all_answers`, `grpo`) and `rl-policy` for a policy slot (`ppo`, `sac`). Both bring torch, as `run-llm` does; without a GPU, its CPU wheel is a quarter of the size:
 
 ```bash
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -98,6 +103,9 @@ python -m pip install ".[rl-llm,rl-policy]"
 
 ```bash
 milli-agents init my-system                      # writes a sample configuration and its own-code file
+milli-agents init team --sample two-agents       # writes a team of two that runs at once, with nothing to download
+milli-agents backtest team/milli-agents.yaml     # runs the agents over the data, a step at a time
+milli-agents paper team/milli-agents.yaml --as-of 2026-01-20T00:00:00Z --for 1d   # a paper day, as if it were then
 milli-agents check my-system/milli-agents.yaml   # says what is wrong, setting by setting
 milli-agents show my-system/milli-agents.yaml    # prints every setting with its default filled in
 milli-agents data                                # says what the sample's data sources give, and under which terms
@@ -148,7 +156,7 @@ One YAML file. `milli-agents init` writes a commented sample, and `milli-agents 
 |---|---|
 | `purpose` | What the system is for, in a sentence. Required. |
 | `mode` | `backtest` (default) or `paper`. Live trading is not built yet. |
-| `agents` | Each agent by name, with the `model` its weights come from. An agent with no model needs a slot that trains it. |
+| `agents` | Each agent by name, with the `model` it answers with (see [Running agents](#running-agents)). An agent with no model needs a slot that trains it. |
 | `optimize` | Leave it out and nothing learns. Otherwise: the `target`, the `rounds`, the `budget`, the `slots` and the `release` rule. |
 
 The `optimize` part of the sample, which `milli-agents init` writes:
@@ -272,7 +280,7 @@ A row that cannot be read is refused with its file, its line and the file's own 
 
 ## The replayed market
 
-What an agent learns on is the market replayed from the data sources, with every bar and item kept from the moment it became known (see Data). Python, for now; no command runs it yet.
+What an agent learns on is the market replayed from the data sources, with every bar and item kept from the moment it became known (see Data). `milli-agents backtest` and `paper` run a team on it (see [Running agents](#running-agents)); in Python:
 
 ```python
 from milli_agents.config import load_config
@@ -296,6 +304,85 @@ episodes = build(market, "BTC-USD", "2026-01-06T00:00:00Z", "2026-01-20T00:00:00
 - **One-decision episodes** (`build`) are made every `step`: the state at the moment, a position held before it, and, apart, what came later: the horizon they were made with, the price an order is sized by, the bar an order then fills at, every close and every item about the asset known up to a horizon later, and, to judge an alert that comes late, the closes and items of the horizon before. Only a reward function reads these. A moment is made only when the data goes on past the horizon (a bar opened a horizon later or after), and, for a slot rewarded by `pnl_net`, `drawdown_penalty` or `risk_adjusted` (`build`'s `rewards`, `pnl_net` unless given), only when a price is known after the order's fill and within the horizon; a moment left out is listed with the reason. A decision in the journal is judged from the same columns, rebuilt from the market. Episodes are written as lines of JSON with a first line that says how they were made; Parquet comes with the training extras.
 
 The settings are a slot's `env`: `fees_bps` (5), `slippage_bps` (2), `horizon` (24h), `step` (1h), `cash` (10000), `bars_shown` (24) and `items_shown` (10). The arithmetic is the four basic operations on numbers added up one at a time in a fixed order, so a replay gives the same numbers on every system; a run over the sample's made-up market is checked against the same digest on Linux, macOS and Windows.
+
+## Running agents
+
+A team is the agents of a configuration. At each moment (a whole number of the team's steps since 1970, UTC), for each asset whose price is known, the agents decide one after another: each after the agents it `listens_to`, and shown their answers. Each is shown the state known then and nothing later. One agent may be the `trader`: it is also shown the share of the worth it holds, orders still waiting counted (as training shows it), and its answer sets the position. Every decision goes into the journal with the model's version, the share held before it (`position`, waiting orders not counted, as the environment and the rewards read it) and what the agent was shown (with the share it was shown, exact, when an order was still waiting: a language model reads it to two places and an ONNX policy clipped to -10 to 10), and its fills and returns are joined to it.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 260
+---
+flowchart TB
+    V(["⏪ State at the moment · bars · items"]) --> TEAM
+    subgraph TEAM["The team decides, one agent after another"]
+        direction LR
+        S("🗞️ sentiment<br/>rule:headline") --> T("🤖 trader<br/>rule:follow")
+    end
+    TEAM --> AFTER
+    subgraph AFTER["Its orders, and the record"]
+        direction LR
+        B("🏦 Paper broker<br/>fills at the next bar") --> J("📒 Journal<br/>decisions · fills · returns")
+    end
+    %% The colours of the first diagram: knowing in blue, the agents in indigo, the orders and the record outlined in indigo.
+    classDef know fill:#0969da,stroke:#0969da,color:#ffffff
+    classDef act fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
+    classDef box fill:#5a5fd614,stroke:#5a5fd6,stroke-width:1.5px,rx:10,ry:10
+    class V know
+    class S,T act
+    class B,J box
+    style TEAM fill:#5a5fd610,stroke:#5a5fd680,rx:16,ry:16
+    style AFTER fill:#5a5fd610,stroke:#5a5fd680,rx:16,ry:16
+    linkStyle default stroke:#8b949e,stroke-width:2px
+```
+
+`milli-agents init team --sample two-agents` writes that team: a sentiment agent that reads the latest made-up note about the asset, and a trader that holds what it says. Both are rules, so it runs with nothing to download:
+
+```text
+$ milli-agents backtest milli-agents.yaml
+Backtest from 2026-01-05T01:00:00Z to 2026-02-03T20:00:00Z, every 1h.
+  moments: 715
+  decisions: 1430
+  orders: 612, filled 612
+  worth: 11,005.08 from 10,000.00 (+10.05%)
+  outcomes: 2042, waiting for later data 0
+  journal: none kept (--journal FILE keeps one)
+  digest: sha256:3a75ababe6dd9d8208ac0020a3d10c16de7f661b7183524905eb25ca8cd7c989
+```
+
+The notes are made up to be right 7 times in 10, so there is something to gain; the number says nothing of a real market.
+
+An agent's settings for running:
+
+| Setting | What it says |
+|---|---|
+| `model` | What answers, from the table below. |
+| `role` | `analyst` (default) or `trader`. At most one agent is the trader. |
+| `answers` | What the agent may answer, such as `[long, flat, short]`; the slot's, when a slot trains it with fixed answers. Needed to run, except by a trader whose model gives a share (an ONNX policy, or own code). |
+| `means` | What an answer means when its word does not say: a share from -1 to 1, or `keep`. Common words are known: `long`, `up`, `positive` mean 1; `flat`, `neutral` 0; `short`, `down`, `negative` -1; `hold` and `keep` keep what is held. Each of a trader's answers needs a meaning. |
+| `listens_to` | The agents whose answers it is shown. They decide first; a circle is refused. An agent a slot trains cannot listen yet: its episodes show no other agents' answers until step RL-16. |
+| `assets` | The assets it decides on; all of them when left out. |
+| `env` | Its `bars_shown`, `items_shown`, and the `horizon` its returns are judged at, written one way across the team (`4h` and `240m` are refused together); a trader's also sets the `step`, the costs and the `cash`. An agent with a slot uses the slot's `env`. All agents decide at the trader's step, or with no trader at the first agent's. |
+| `most_calls` | The most times an outside LLM is asked in one run (500); each ask is tried at most twice. A backtest that may ask more, once a moment about each asset, is refused before the first call. Paper cannot know which assets are still to come, so it checks the assets known at its first moment, and stops once the limit is reached. |
+
+| `model` | What answers | Needs |
+|---|---|---|
+| `rule:flat` · `rule:momentum` · `rule:headline` · `rule:follow` | A fixed rule: hold nothing; the way the closes shown moved; the first word with a meaning in the latest headline about the asset; the way of the first agent it listens to. | nothing |
+| `anthropic:<model>`, such as `anthropic:claude-haiku-5-5` | An outside LLM, asked at temperature 0 with your own key, from `ANTHROPIC_API_KEY`, or from the system's key store under `milli-agents` / `anthropic` when keyring is installed (`pip install keyring`). A key with a line end, a space or a control character is refused. It does not learn, so no slot can train it. A failed call is tried once more after 2 seconds, then the run stops; an error never shows the key. | your key; each call costs |
+| a `.onnx` file | A policy shown the moves of the latest `bars_shown` closes and the position (clipped to -10 to 10). One output is the share to hold (clipped to -1 to 1); one output per answer picks the highest. Its metadata says which definition of those numbers it learned on, `features_version` (now `"1"`), as the trainers write it; a file without it, or learned on another, is refused. To add it to a file of your own, keeping its other metadata (`pip install onnx`): `m = onnx.load(path); onnx.helper.set_model_props(m, {**{p.key: p.value for p in m.metadata_props}, "features_version": "1"}); onnx.save(m, path)`. | `run-onnx` |
+| a folder of weights, or of a LoRA adapter on its base | A language model shown the messages a slot is trained on. With fixed answers it gives the one whose first token is the most probable, which is what the all-answers update trains. A slot trained by grpo writes its decision, and the whole of it is read as one word, as its rewards read it (`long, then flat` means nothing). It is shown the messages as its trainer renders them (`milli_rl.prompts.render`: through its chat template, or, without one, joined by blank lines), and downloads nothing: an adapter names its base, and a relative name is read from the adapter's folder. | `run-llm` |
+| `milli/<name>` | A version on Milli: pulling it comes with the milli target (step RL-14). Until then, download its weights and name the folder. | |
+
+A slot with `algo: custom` runs your own code: its `load(artifact)` is given the model's path, and what it gives answers with `act(observation)`. Each decision records the model's `version`: the rule or the outside model by name, or a hash of the files (`onnx:sha256:…` with the weights files it names, `weights:sha256:…`, an adapter with its base), leaving out hidden files such as `.DS_Store` and `.cache`.
+
+- **A backtest** pulls the stretch's data once and moves through it a step at a time. A source whose data is at hand (a file, made-up data) is pulled whole, so the first states show every bar and item they would with all of the data. A source asked for a stretch over the network (an API, an exchange) is asked once, from as far before the start as every agent's `bars_shown` bars take by the bar it states, with two bars and its delay to spare (a week when it states no bar). Its first states then show fewer items than all of its data would when its items are older, fewer bars when its market closes for longer than the two bars to spare, and fewer bars when it states no bar and a week holds fewer than `bars_shown` of them (set its `bar`). `--history` pulls every source from one length of time before the start instead. It pulls up to the longest horizon after the end, so the last decisions' returns are known. Without `--start` and `--end` it runs over the whole data, less the longest horizon; a source that pulls a stretch (an API, an exchange) needs both.
+- **Paper** goes by a clock. At each moment it waits until then, and 3 seconds more for the bar to settle, pulls what has become known (from where a backtest would: data at hand whole at the first moment, and then each source from the oldest bar or item of it a state can still show, so a big file is not pulled whole every moment, unless it holds such a record from long ago: an asset whose data stopped then, or a rare item), decides and orders; an order fills once the bar after it is known. A moment the clock is already a step past (a machine that slept) is skipped, not decided late. `--as-of` runs it as if it were then, on data that exists, so a paper day takes seconds.
+- **Both trade as the environment does**, each asset as `ReplayEnv` trades one. The trader holds its answer's share of the whole worth, sized at the last price known and filled at the next bar's close with the trader's costs, and is shown the share it holds the same way. So `long` in two assets holds the worth twice over, and the run says so (`leverage: the trader can hold up to 2 times the worth`): give the trader one asset, or, for a model that is not a rule, answers that mean less (`means: {long: 0.5, short: -0.5}`). Each step brings the holding back to the share when the price has moved it off (a short, or a share below 1). `keep`, or an answer that names none of the answers (an outside LLM may write one), trades nothing. A moment comes every step, as in the environment: when a market is closed, or an asset's data has stopped, the latest price is the price, and an order waits for the next bar (one that never comes never fills).
+- **A run stops** once the account is worth nothing, as the environment's stretch does, and is worth then what it was worth at that moment. It also stops when a model cannot answer (an outside LLM that is not reached or asked past its `most_calls`, an ONNX or weights model that fails or runs out of memory): it says why, keeps every decision made until then in the journal (also those made earlier in the moment it failed), and the command ends with 1.
+- **Each run starts a journal of its own**, and records the fills known by its end.
+- **Tests hold them together:** the runtime places the same orders at the same prices as `ReplayEnv` over 120 steps, also with a step shorter than the bar, records the same position, and shows the trader that position with orders still waiting counted; a paper run as of a past day decides, fills and ends worth what the backtest of that day does, also with an asset that starts later, with a source's delay, and when the run stops; the first states of data at hand show what the whole data shows, for news items however old, a market closed at night and at weekends, and assets whose news differs; a source asked for a stretch is asked once, from the same start on paper as in a backtest; and changing what became known after a moment changes nothing an agent is shown up to it, nor the position it holds.
 
 ## Rewards
 
@@ -327,7 +414,7 @@ What an answer means is a number from -1 to 1, or `keep`: for trading, the share
 | -1 | `short` `down` `bearish` `negative` |
 | `keep` | `hold` `keep` |
 
-`buy` and `sell` say nothing of how much, so a slot that answers them gives them a meaning. An answer that has no meaning is invalid: `invalid_answer` gives it -1 and every other reward 0. A decision in the journal is judged with its `position` as the share of the worth held before it (none is 0); after a rise it may be past 1, and past 10 it is refused as more likely a number of units.
+`buy` and `sell` say nothing of how much, so a slot that answers them gives them a meaning. An answer that has no meaning is invalid: `invalid_answer` gives it -1 and every other reward 0. A decision in the journal is judged with its `position` as the share of the worth held before it (none is 0); after a rise it may be past 1, and past 10 it is refused as more likely a number of units. The journal does not say what orders were still waiting, so a decision made while one was (a step shorter than the bar) is judged as if none were, and its score may differ from what the account made.
 
 | Reward | What it is | Its settings |
 |---|---|---|
@@ -405,6 +492,8 @@ second = run_round(
     earlier=episodes(a, b),
 )
 ```
+
+To run a language-model candidate as an agent's model, give `base` as the absolute folder the base model was downloaded to. The adapter records `base` as given, and the runtime loads only a base that is a folder, reading a relative one from the adapter's folder: a candidate trained from a Hub name, as above, is refused until its `adapter_config.json` names the folder.
 
 | Trainer | Slot | How it learns |
 |---|---|---|
@@ -512,6 +601,6 @@ ruff check . && ruff format --check .
 
 The README's figures are drawn from the code and the tests' own markets by `python docs/figures/make_figures.py`, and a test fails when a file differs from what it draws.
 
-CI runs the full suite on Linux for every pull request, and the tests marked `portability` on macOS and Windows. Today every test has the mark. The trainers' tests skip without their extras, so one more Linux job installs `rl-llm` and `rl-policy` (with torch's CPU wheel) and runs them; there, an extra that will not import fails the run. CI installs the package as a wheel, not in place, so a file missing from the package fails there.
+CI runs the full suite on Linux for every pull request, and the tests marked `portability` on macOS and Windows. Today every test has the mark. Tests that need an extra skip without it, so two more Linux jobs install extras, with torch's CPU wheel: one `run-onnx` and `run-llm` for the agent runtime's models, the other `rl-llm` and `rl-policy` for the trainers. There, a test that needs an extra the job installs fails if it will not import, instead of skipping (`MILLI_EXTRAS`). CI installs the package as a wheel, not in place, so a file missing from the package fails there.
 
 Rules that keep the code portable: paths through `pathlib`, text read and written as UTF-8, no shell commands, no POSIX-only calls, and heavy libraries only as extras.

@@ -1,0 +1,27 @@
+# A sample team of two agents. It runs as soon as it is written, with nothing to download:
+#   milli-agents backtest milli-agents.yaml
+#   milli-agents paper milli-agents.yaml --as-of 2026-01-20T00:00:00Z --for 1d
+# Both agents are fixed rules on made-up data. To give an agent a model, set its model to
+# anthropic:<model> (your own key), an .onnx file, or a folder of weights.
+
+purpose: "Testing a team of two agents on made-up data"
+mode: paper
+
+agents:
+  sentiment:                         # reads the latest note about each asset
+    model: "rule:headline"
+    answers: [negative, neutral, positive]
+    env: {horizon: 4h}               # judged by the move over the 4 hours a note speaks of
+  trader:                            # holds what the sentiment agent says: long, nothing or short
+    model: "rule:follow"
+    role: trader
+    answers: [long, flat, short]
+    listens_to: [sentiment]          # decides after it, and is shown its answer
+    env: {fees_bps: 5, slippage_bps: 2, step: 1h, horizon: 4h, cash: 10000}
+
+data:
+  market:
+    adapter: synthetic               # made-up hourly prices, January 2026
+    seed: 7
+    assets: {BTC-USD: 95000}         # one asset: long in two would hold the worth twice over
+    notes: {every: 6h, right: 0.7, move_bps: 60, lasts: 4h}   # notes that come before a move, right 7 times in 10

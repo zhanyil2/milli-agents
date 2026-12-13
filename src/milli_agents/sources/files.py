@@ -20,6 +20,7 @@ from .tables import Table
 
 @adapter("file")
 class File(Source):
+    at_hand = True
     terms = Terms(
         of="you",
         relies_on=(

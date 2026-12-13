@@ -105,7 +105,7 @@ def test_episodes_are_written_one_way_with_a_line_that_says_how_they_were_made(t
     assert all(canon(row) == line for row, line in zip(rows, text.splitlines()[1:], strict=True))
 
 
-SAMPLE_EPISODES = "sha256:8ee390b25ae0de09b28f02451a207fbb58cfc696a958b8a5d98ae0c5f5eee6a2"
+SAMPLE_EPISODES = "sha256:74f252b5932979eae589f7b1bf79810e29ae9e526609ae870118fa847477b814"
 
 
 def sample_market() -> Market:

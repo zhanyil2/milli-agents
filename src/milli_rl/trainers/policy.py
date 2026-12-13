@@ -43,7 +43,9 @@ REWARD_SCALE = 100.0  # the step rewards in percent of the starting cash
 CHECKS = 10
 ENTROPY = "sac.log_ent_coef"  # SAC's learned entropy coefficient, beside the network's weights
 ONNX_TOLERANCE = 1e-5  # how far policy.onnx may answer from the policy itself, in share
-ONNX_OPSET = 18  # written as IR 10: onnxruntime 1.18 and later, the agent runtime's floor; checked with 1.18 and 1.32
+# Written as IR 10, which onnxruntime 1.18 and later read (the agent runtime asks for 1.19, the
+# first to work with numpy 2); checked with 1.18 and 1.32.
+ONNX_OPSET = 18
 
 
 def deterministic_share(model: Any, seen: Any) -> Any:

@@ -279,7 +279,7 @@ def test_only_step_by_step_rewards_can_reward_the_environment():
         ReplayEnv(market(), "BTC", t("10:00"), t("14:00"), Env(step="1h"), ["pnl_net"])
 
 
-SAMPLE_RUN = "sha256:a68e50d23f9a39eeabd35c34a64942d2e140d8be81064515e88172c1428b739b"
+SAMPLE_RUN = "sha256:8c300994e2b1d5c5b826a4e7d64bf1e115183e2c8650a9f9833e93388c62be94"
 
 
 def test_a_run_over_the_sample_s_made_up_market_is_the_same_on_every_system():

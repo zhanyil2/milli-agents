@@ -29,6 +29,9 @@ jobs:
           - { os: ubuntu-latest, python: "3.13", set: full }
           - { os: macos-latest, python: "3.12", set: portability }
           - { os: windows-latest, python: "3.12", set: portability }
+          # The agent runtime's models with their extras (CPU torch): the ONNX and weights
+          # tests skip where these are not installed.
+          - { os: ubuntu-latest, python: "3.12", set: runtime }
           # The trainers' tests need the extras rl-llm and rl-policy, and skip without them.
           # One Linux job installs them, with torch's CPU wheel: tiny models, a few minutes.
           - { os: ubuntu-latest, python: "3.12", set: rl }
@@ -45,7 +48,9 @@ jobs:
         env:
           SET: ${{ matrix.set }}
         run: |
-          if [ "$SET" = "rl" ]; then
+          if [ "$SET" = "runtime" ]; then
+            python -m pip install ".[dev,run-onnx,run-llm]" onnx --extra-index-url https://download.pytorch.org/whl/cpu
+          elif [ "$SET" = "rl" ]; then
             python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
             python -m pip install ".[dev,rl-llm,rl-policy]"
           else
@@ -60,8 +65,9 @@ jobs:
         shell: bash
         env:
           SET: ${{ matrix.set }}
-          # In the job with the extras, a trainer test whose extra will not import fails, not skips.
-          MILLI_EXTRAS: ${{ matrix.set == 'rl' && 'required' || '' }}
+          # In the two jobs with extras, a test that needs an extra the job installs fails if it
+          # will not import, instead of skipping (tests/extras.py).
+          MILLI_EXTRAS: ${{ matrix.set == 'rl' && 'required' || matrix.set == 'runtime' && 'run-onnx,run-llm' || '' }}
         run: |
           if [ "$SET" = "portability" ]; then
             python -m pytest -m portability
