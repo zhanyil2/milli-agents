@@ -11,6 +11,7 @@ configuration and the tiny model, `rounds` runs each round's job as a process of
 from __future__ import annotations
 
 import json
+import shutil
 
 import pytest
 import tiny_llm
@@ -56,7 +57,8 @@ def test_a_candidate_identical_to_its_parent_gets_no_clear_difference(sample, tm
     # A round whose training cannot move its decisions: one step at a learning rate of 1e-9.
     # Its candidate decides as the base does in every block, so they differ by 0 in each.
     data = yaml.safe_load((sample / "milli-agents.yaml").read_text(encoding="utf-8"))
-    data["agents"]["trader"]["model"] = str(sample / "tiny-base")
+    shutil.copytree(sample / "tiny-base", tmp_path / "tiny-base")  # beside the configuration, as init makes it
+    data["agents"]["trader"]["model"] = "tiny-base"
     data["optimize"]["rounds"]["max"] = 1
     data["optimize"]["slots"]["trader"]["params"].update(steps=1, learning_rate=1e-9)
     (tmp_path / "milli-agents.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
