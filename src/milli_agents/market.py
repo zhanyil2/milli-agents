@@ -8,14 +8,16 @@ from a view's state, so nothing that became known later can reach it.
 
 from __future__ import annotations
 
+import json
 import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping
 from datetime import datetime
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
-from .journal import digest_of, stamp, utc
+from .journal import Refused, digest_of, stamp, utc
 from .sources import Bar, NewsItem, Source, written
 
 
@@ -150,6 +152,10 @@ class Market:
         n = bisect_left(starts, at)
         return its[n] if n < len(its) else None
 
+    def first(self, asset: str) -> datetime:
+        """When the earliest bar of `asset` became known: where its data starts."""
+        return self._of(asset)[0].at
+
     def last(self, asset: str) -> datetime:
         """When the latest bar of `asset` became known: where its data ends."""
         return self._of(asset)[-1].at
@@ -170,8 +176,44 @@ class Market:
 
     def digest(self) -> str:
         """`sha256:` and the hash of every bar and item, written one way."""
+        return digest_of(self._written())
+
+    def _written(self) -> str:
         bars = sorted((bar for its in self._bars.values() for bar in its), key=lambda bar: (bar.at, bar.asset))
-        return digest_of(written(bars, self._items))
+        return written(bars, self._items)
+
+    def until(self, moment: Any) -> Market:
+        """The bars and items that became known at or before `moment`."""
+        moment = moment_of(moment, "a market's last moment")
+        bars = [bar for its in self._bars.values() for bar in its if bar.at <= moment]
+        return Market(bars, [item for item in self._items if item.at <= moment])
+
+    def write(self, path: Path) -> str:
+        """Every bar and item to `path`, a line of JSON each, written one way (the same bytes on
+        every system), and the digest of what was written: the market's own."""
+        text = self._written()
+        Path(path).write_bytes(text.encode("utf-8"))
+        return digest_of(text)
+
+    @classmethod
+    def read(cls, path: Path) -> Market:
+        """A market as `write` wrote it."""
+        bars, items = [], []
+        for number, text in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+            try:
+                record = json.loads(text)
+                ((kind, data),) = record.items()
+                if kind == "bar":
+                    bars.append(Bar(**data))
+                elif kind == "item":
+                    items.append(NewsItem(**data))
+                else:
+                    raise ValueError(f"a {kind!r} is neither a bar nor an item")
+            except (ValueError, TypeError, AttributeError, Refused) as error:
+                raise MarketError(
+                    f"{path}, line {number}: not a bar or an item as a market writes it ({error})"
+                ) from None
+        return cls(bars, items)
 
     def _of(self, asset: str) -> list[Bar]:
         if asset not in self._bars:

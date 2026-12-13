@@ -364,6 +364,9 @@ class _Slot(_Settings):
     env: Env = Field(default_factory=Env)
     warm_start: Literal["best_so_far"] = "best_so_far"
     replay_share: Number = Field(0.3, ge=0, lt=1)
+    # The least gain a block the gate calls better, in the units of the slot's score: none, 0.001
+    # (a tenth of a percent of the cash) for a slot that trades and 0.02 a decision for one that does not.
+    smallest_gain: Number | None = Field(None, gt=0)
 
 
 class _BuiltIn(_Slot):
@@ -443,8 +446,19 @@ Slot = Annotated[AllAnswers | Grpo | Ppo | Sac | Custom, Field(discriminator="al
 class Rounds(_Settings):
     max: Whole = Field(12, ge=1)
     history: Literal["walk_forward"] = "walk_forward"
+    first: Duration = "14d"  # on history: the time the first round trains on, before the first scoring window
+    window: Duration = "7d"  # on history: each round's scoring window, one after another
+    validation: Number = Field(0.2, gt=0, lt=1)  # the share of a round's new time that chooses the checkpoint
     then_every: Duration = "7d"
     stop_after_no_gain: Whole = Field(2, ge=1)
+
+
+class Gate(_Settings):
+    """How a round's candidate is compared with its parent (milli_agents.gate)."""
+
+    looks: Whole = Field(10, ge=1, le=1000)  # comparisons a scoring window allows; each is at 0.05 / looks
+    resamples: Whole = Field(10_000, ge=100, le=1_000_000)  # of the paired bootstrap
+    disagreement: Number = Field(0.08, gt=0, le=1)  # what a window can prove is said for versions this far apart
 
 
 class Budget(_Settings):
@@ -470,6 +484,7 @@ class Optimize(_Settings):
     one_slot_per_round: bool = True
     agent_weights: Literal["bandit", "off"] = "bandit"
     slots: dict[str, Slot] = Field(default_factory=dict)
+    gate: Gate = Field(default_factory=Gate)
     release: Release = Field(default_factory=Release)
 
     @model_validator(mode="before")
