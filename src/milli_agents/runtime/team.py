@@ -205,7 +205,11 @@ class Team:
             if not isinstance(answer, str):
                 raise ModelError(f"{member.name} answered {answer!r}, which is not text")
             return meaning_of(answer, member.means)
-        if isinstance(answer, bool) or not isinstance(answer, numbers.Real) or not -1 <= float(answer) <= 1:
+        if isinstance(answer, numbers.Integral) and not isinstance(answer, bool):
+            share = -1 <= answer <= 1  # as an integer: float() of a huge one overflows
+        else:
+            share = not isinstance(answer, bool) and isinstance(answer, numbers.Real) and -1 <= float(answer) <= 1
+        if not share:
             raise ModelError(
                 f"{member.name} gave {answer!r}: a policy gives the share of the worth to hold, from -1 to 1"
             )

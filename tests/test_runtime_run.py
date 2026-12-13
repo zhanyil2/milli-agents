@@ -210,7 +210,14 @@ def test_a_policy_must_give_a_share_and_a_chooser_text(tmp_path):
         def answer(self, ask):
             return self.value
 
-    for value, said in [(1.5, "gave 1.5: a policy gives the share"), (True, "gave True"), ("long", "gave 'long'")]:
+    huge = 10**400  # past any float: refused as a share, not an OverflowError
+    cases = [
+        (1.5, "gave 1.5: a policy gives the share"),
+        (True, "gave True"),
+        ("long", "gave 'long'"),
+        (huge, "gave 1000"),
+    ]
+    for value, said in cases:
         team = Team(loads(tmp_path, {"trader": trader()}), tmp_path, load=lambda *a, value=value, **k: Gives(value))
         team.members[0].answers = None
         with pytest.raises(ModelError, match=said):
