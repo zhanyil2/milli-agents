@@ -15,9 +15,10 @@ a paper period:
   the agents run, once the gate called it `better` and its paper runs together cover
   `release.paper_days` days. A paper run counts when it ran to its end without skipping a moment,
   while its journal is unchanged (the same digest), and when every decision of the slot's agent
-  in it carries the candidate's version (one version for all its runs). It counts only the time
-  new market data reached: past the data's end, a run decides on the last price known, which is
-  no time on paper. Runs that overlap count their time once.
+  in it carries the candidate's version (one version for all its runs). It counts only the
+  moments (a step each) at which every asset the agent decided on had new market data: past the
+  data's end, or in a hole in it, a run decides on the last price known, which is no time on
+  paper. Runs that overlap count their time once.
 - **Roll back.** `milli-agents rollback <config>` returns to what the agents ran before the
   current release: the release before it, or the configuration's own model.
 
@@ -32,6 +33,7 @@ default folder (`series/<slot>` beside the configuration).
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -49,6 +51,22 @@ POLICY_ALGOS = ("ppo", "sac")
 
 class ReleaseError(MarketError):
     """Why a candidate cannot be put on paper, released or rolled back, said in words."""
+
+
+def _ill_formed(function):
+    """A file of the series that reads as JSON of the right format but lacks what it should
+    hold (edited by hand) is said in words, not as a traceback."""
+
+    @functools.wraps(function)
+    def said(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except (KeyError, IndexError, TypeError) as error:
+            raise ReleaseError(
+                f"a file of the series is ill-formed ({type(error).__name__}: {error}): put it back as it was written"
+            ) from None
+
+    return said
 
 
 def _read(path: Path, form: str, empty: dict[str, Any]) -> dict[str, Any]:
@@ -88,6 +106,7 @@ def series_of(config: Config, folder: Path, slot: str | None, series: Path | Non
     return name, found
 
 
+@_ill_formed
 def candidate(series: Path, round_number: int) -> dict[str, Any]:
     """Round `round_number`'s record from the series' lineage: a round that finished."""
     path = Path(series) / "lineage.json"
@@ -105,6 +124,7 @@ def candidate(series: Path, round_number: int) -> dict[str, Any]:
     return record
 
 
+@_ill_formed
 def model_of(series: Path, record: dict[str, Any], algo: str) -> Path | tuple[Path, Path]:
     """What the agent runtime runs for a round's candidate: the folder of an adapter, a policy's
     `policy.onnx`, or for own code its artifact and the copy of the code the gate judged it with
@@ -132,11 +152,14 @@ def model_of(series: Path, record: dict[str, Any], algo: str) -> Path | tuple[Pa
     return path / "policy.onnx" if algo in POLICY_ALGOS else path
 
 
-def released_models(config: Config, folder: Path) -> dict[str, tuple[Path, int]]:
-    """For each slot whose series (in the default folder) has a current release: what its agent
-    runs, and the round it came from."""
-    found: dict[str, tuple[Path, int]] = {}
+@_ill_formed
+def released_models(config: Config, folder: Path, but: str | None = None) -> dict[str, tuple[Any, int]]:
+    """For each slot (but `but`) whose series in the default folder has a current release: what
+    its agent runs, and the round it came from."""
+    found: dict[str, tuple[Any, int]] = {}
     for name, slot in (config.optimize.slots if config.optimize else {}).items():
+        if name == but:
+            continue
         series = Path(folder) / "series" / name
         releases = _read(series / "releases.json", RELEASES_FORMAT, {})
         current = releases.get("current")
@@ -145,7 +168,9 @@ def released_models(config: Config, folder: Path) -> dict[str, tuple[Path, int]]
         try:
             chosen = releases["releases"][current]
             record = candidate(series, chosen["round"])
-            same = chosen["candidate_digest"] == record["candidate_digest"]
+            same = chosen["candidate_digest"] == record["candidate_digest"] and chosen.get("code_digest") == record.get(
+                "code_digest"
+            )
         except (KeyError, IndexError, TypeError) as error:
             raise ReleaseError(f"{series / 'releases.json'} cannot be read: {type(error).__name__}: {error}") from None
         if not same:
@@ -169,6 +194,7 @@ def check_paper_start(config: Config, slot: str, record: dict[str, Any], start: 
         )
 
 
+@_ill_formed
 def record_paper(
     series: Path, record: dict[str, Any], journal: Path, ran: Any, version: str, clock: str, agent: str
 ) -> dict[str, Any]:
@@ -177,7 +203,17 @@ def record_paper(
     data = _read(path, PAPER_FORMAT, {"format": PAPER_FORMAT, "runs": []})
     with Journal(journal, create=False) as kept:
         digest = kept.digest()
-        decisions = len(kept.decisions(agent))
+        made = kept.decisions(agent)
+    decisions = len(made)
+    assets = {d.asset for d in made}
+    moments = sorted(set.intersection(*(set(ran.fresh.get(a, ())) for a in assets))) if assets else []
+    step = timedelta(seconds=seconds(ran.step))
+    fresh: list[list[datetime]] = []
+    for at in moments:  # a step each, joined where they meet
+        if fresh and fresh[-1][1] == at:
+            fresh[-1][1] = at + step
+        else:
+            fresh.append([at, at + step])
     run = {
         "round": record["round"],
         "candidate_digest": record["candidate_digest"],
@@ -193,13 +229,14 @@ def record_paper(
         "skipped": ran.skipped,
         "failed": bool(ran.failed),
         "stopped": ran.stopped or None,
-        "data_until": None if ran.data_until is None else stamp(ran.data_until),
+        "fresh": [[stamp(a), stamp(min(b, ran.end))] for a, b in fresh],  # when its assets had new data
     }
     data["runs"].append(run)
     _write(path, data)
     return run
 
 
+@_ill_formed
 def paper_days(series: Path, record: dict[str, Any], slot: str) -> tuple[float, list[dict[str, Any]], list[str]]:
     """How many days the paper runs of round `record`'s candidate cover together, the time new
     market data reached only and overlaps once; the runs that count; and why each of the others
@@ -227,8 +264,11 @@ def paper_days(series: Path, record: dict[str, Any], slot: str) -> tuple[float, 
             if not run["decisions"]:
                 why.append(f"{name}: {run['agent']} made no decision")
                 continue
-            reached = None if run["data_until"] is None else min(utc(run["end"]), utc(run["data_until"]))
-            if reached is None or reached <= utc(run["start"]):
+            if run.get("fresh") is None:
+                why.append(f"{name}: written by an earlier version, which did not record when new data came")
+                continue
+            fresh = [(utc(a), utc(b)) for a, b in run["fresh"]]
+            if not fresh:
                 why.append(f"{name}: no new market data came while it ran (the data ends before {run['start']})")
                 continue
             journal = (Path(series) / name) if not Path(name).is_absolute() else Path(name)
@@ -243,9 +283,13 @@ def paper_days(series: Path, record: dict[str, Any], slot: str) -> tuple[float, 
             if versions != {run["version"]}:
                 why.append(f"{name}: not every decision of {run['agent']} was the candidate's")
                 continue
-            if reached < utc(run["end"]):
-                why.append(f"{name}: counted to {stamp(reached)}, where new market data ended")
-            counted.append({**run, "_reached": reached})
+            had = sum((b - a for a, b in fresh), timedelta(0))
+            if had < utc(run["end"]) - utc(run["start"]):
+                ran_for = (utc(run["end"]) - utc(run["start"])) / timedelta(days=1)
+                why.append(
+                    f"{name}: counts {had / timedelta(days=1):.2f} of its {ran_for:.2f} days, when new market data came"
+                )
+            counted.append({**run, "_fresh": fresh})
     except (KeyError, TypeError, ValueError) as error:
         raise ReleaseError(f"{Path(series) / 'paper.json'} cannot be read: {type(error).__name__}: {error}") from None
     if len({run["version"] for run in counted}) > 1:  # one candidate, one version: the latest run's
@@ -256,7 +300,7 @@ def paper_days(series: Path, record: dict[str, Any], slot: str) -> tuple[float, 
             if run["version"] != latest
         ]
         counted = [run for run in counted if run["version"] == latest]
-    spans = sorted((utc(r["start"]), r.pop("_reached")) for r in counted)
+    spans = sorted(span for r in counted for span in r.pop("_fresh"))
     covered, reach = timedelta(0), None
     for a, b in spans:
         if reach is None or a > reach:
@@ -266,6 +310,7 @@ def paper_days(series: Path, record: dict[str, Any], slot: str) -> tuple[float, 
     return covered / timedelta(days=1), counted, why
 
 
+@_ill_formed
 def release(config: Config, slot: str, series: Path, round_number: int, now: datetime) -> dict[str, Any]:
     """Release round `round_number`'s candidate: the agents run it from now on."""
     record = candidate(series, round_number)
@@ -292,6 +337,7 @@ def release(config: Config, slot: str, series: Path, round_number: int, now: dat
             "round": round_number,
             "candidate": record["candidate"],
             "candidate_digest": record["candidate_digest"],
+            "code_digest": record.get("code_digest"),  # own code: the code it was judged with
             "at": stamp(now),
             "paper_days": round(days, 4),
             "paper": [r["journal"] for r in counted],
@@ -305,6 +351,7 @@ def release(config: Config, slot: str, series: Path, round_number: int, now: dat
     return data["releases"][-1]
 
 
+@_ill_formed
 def rollback(series: Path, now: datetime) -> int | None:
     """Return to what ran before the current release, and say its round; None when that is the
     configuration's own model."""

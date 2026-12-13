@@ -292,7 +292,10 @@ def test_paper_time_past_the_data_does_not_count(learned, tmp_path, capsys):
     )
     said = capsys.readouterr().out
     counted = float(re.search(r"([0-9.]+) of the 2 days", said)[1])
-    assert 0.5 - 1 / 8 <= counted <= 0.5 + 1 / 8 and f"counted to {stamp(end + timedelta(hours=3))}" in said
+    assert (
+        0.5 - 1 / 8 <= counted <= 0.5 + 1 / 8
+        and f"counts {counted:.2f} of its 1.00 days, when new market data came" in said
+    )
 
 
 def test_own_code_runs_on_paper_by_the_code_the_gate_judged(learned, tmp_path, capsys):
@@ -439,3 +442,131 @@ def test_an_artifact_that_needs_the_training_module_fails_as_it_would_in_the_run
     assert pickles != EXAMPLE and "pickle.load" in pickles
     assert main(["rounds", str(own(tmp_path, pickles))]) == 1
     assert "the own code's load of the candidate failed: ModuleNotFoundError" in capsys.readouterr().out
+
+
+def test_a_hole_in_the_data_is_no_time_on_paper():
+    from milli_agents.market import Market
+    from milli_agents.runtime.run import fresh_at
+    from milli_agents.sources import Bar
+
+    start, hour = utc("2026-01-01T00:00:00Z"), timedelta(hours=1)
+    hours = [n for n in range(24) if not 6 <= n < 12]  # nothing came from 07:00 to 12:00
+    eth = Market([Bar("ETH-USD", start + (n + 1) * hour, 3000.0, start=start + n * hour) for n in hours])
+    fresh = [n for n in range(1, 25) if fresh_at(eth, start + n * hour, "1h")]
+    assert fresh == [n for n in range(1, 25) if not 7 <= n < 13]
+    # Daily bars count a day each; a source's delay does not lengthen that.
+    late = Market(
+        [Bar("BTC-USD", start + (d + 1) * 24 * hour + 5 * hour, 95000.0, start=start + d * 24 * hour) for d in range(3)]
+    )
+    last = start + 3 * 24 * hour + 5 * hour
+    assert fresh_at(late, last + 23 * hour, "1h") == ["BTC-USD"] and fresh_at(late, last + 24 * hour, "1h") == []
+
+
+def test_paper_time_counts_when_the_agents_own_assets_had_new_data(tmp_path):
+    from types import SimpleNamespace
+
+    from milli_agents.journal import Decision
+    from milli_agents.release import record_paper
+
+    start, hour = utc("2026-01-01T00:00:00Z"), timedelta(hours=1)
+    with Journal(tmp_path / "paper.sqlite") as journal:
+        journal.record(Decision(start, "analyst", "up", "ETH-USD", "v1"))
+        journal.record(Decision(start, "trader", "long", "BTC-USD", "v2"))
+        journal.record(Decision(start, "pair", "long", "BTC-USD", "v3"))
+        journal.record(Decision(start, "pair", "short", "ETH-USD", "v3"))
+    ran = SimpleNamespace(
+        start=start,
+        end=start + 5.5 * hour,
+        step="1h",
+        moments=6,
+        skipped=0,
+        failed=None,
+        stopped="",
+        fresh={
+            "BTC-USD": tuple(start + n * hour for n in range(6)),
+            "ETH-USD": (start, start + hour, start + 4 * hour),
+        },
+    )
+    record = {"round": 1, "candidate_digest": "sha256:" + "1" * 64}
+    analyst = record_paper(tmp_path, record, tmp_path / "paper.sqlite", ran, "v1", "clock", "analyst")
+    assert analyst["fresh"] == [
+        [stamp(start), stamp(start + 2 * hour)],
+        [stamp(start + 4 * hour), stamp(start + 5 * hour)],
+    ]
+    trader = record_paper(tmp_path, record, tmp_path / "paper.sqlite", ran, "v2", "clock", "trader")
+    assert trader["fresh"] == [[stamp(start), stamp(start + 5.5 * hour)]]  # to the run's end, not a step past it
+    pair = record_paper(tmp_path, record, tmp_path / "paper.sqlite", ran, "v3", "clock", "pair")
+    assert pair["fresh"] == analyst["fresh"]  # an agent of two assets needs new data on both
+
+
+def test_a_broken_release_of_the_slot_does_not_stop_its_next_candidate_going_on_paper(learned, tmp_path, capsys):
+    two_days_on_paper(learned, tmp_path, capsys)
+    assert main(["release", str(learned), "--round", "1"]) == 0
+    series = tmp_path / "series" / "trader"
+    releases = json.loads((series / "releases.json").read_text(encoding="utf-8"))
+    releases["releases"][0]["candidate_digest"] = "sha256:" + "0" * 64
+    (series / "releases.json").write_text(json.dumps(releases), encoding="utf-8")
+    capsys.readouterr()
+    assert main(["backtest", str(learned)]) == 2
+    args = ["paper", str(learned), "--candidate", "1", "--as-of", after_window(tmp_path, 3), "--for", "1d"]
+    assert main(args) == 0, capsys.readouterr().err
+
+
+def test_an_own_code_artifact_with_hidden_files_is_refused(tmp_path, capsys):
+    hides = FLAT.replace(
+        '    context.artifact.write_text("{}", encoding="utf-8")',
+        "    context.artifact.mkdir()\n"
+        '    (context.artifact / ".state.json").write_text("{}", encoding="utf-8")\n'
+        '    (context.artifact / "table.json").write_text("{}", encoding="utf-8")',
+    )
+    assert hides != FLAT
+    assert main(["rounds", str(own(tmp_path, hides))]) == 1
+    assert "the artifact holds hidden files (.state.json)" in capsys.readouterr().out
+
+
+def test_a_release_whose_judged_code_changed_is_not_run(learned, tmp_path, capsys):
+    two_days_on_paper(learned, tmp_path, capsys)
+    assert main(["release", str(learned), "--round", "1"]) == 0
+    series = tmp_path / "series" / "trader"
+    releases = json.loads((series / "releases.json").read_text(encoding="utf-8"))
+    assert releases["releases"][0]["code_digest"] == lineage(tmp_path)["rounds"][0]["code_digest"]
+    releases["releases"][0]["code_digest"] = "sha256:" + "0" * 64
+    (series / "releases.json").write_text(json.dumps(releases), encoding="utf-8")
+    capsys.readouterr()
+    assert main(["backtest", str(learned)]) == 2
+    assert "is not the candidate its lineage names now" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("damage", ["current", "before", "candidate", "status"])
+def test_a_series_file_edited_by_hand_is_said_in_words(learned, tmp_path, capsys, damage):
+    series = tmp_path / "series" / "trader"
+    if damage in ("current", "before"):
+        two_days_on_paper(learned, tmp_path, capsys)
+        assert main(["release", str(learned), "--round", "1"]) == 0
+        path = series / "releases.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if damage == "current":
+            del data["current"]
+        else:
+            del data["releases"][0]["before"]
+        args = ["release", str(learned), "--round", "1"] if damage == "current" else ["rollback", str(learned)]
+    else:
+        path = series / "lineage.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["rounds"][0][damage]
+        args = ["paper", str(learned), "--candidate", "1", "--as-of", after_window(tmp_path), "--for", "1d"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    capsys.readouterr()
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err and ("is ill-formed" in err or "cannot be read" in err), err
+
+
+def test_a_paper_run_recorded_without_when_data_came_is_not_counted(learned, tmp_path, capsys):
+    two_days_on_paper(learned, tmp_path, capsys)
+    path = tmp_path / "series" / "trader" / "paper.json"
+    paper = json.loads(path.read_text(encoding="utf-8"))
+    del paper["runs"][0]["fresh"]
+    path.write_text(json.dumps(paper), encoding="utf-8")
+    assert main(["release", str(learned), "--round", "1"]) == 2
+    assert "round-001-1.sqlite: written by an earlier version" in capsys.readouterr().err

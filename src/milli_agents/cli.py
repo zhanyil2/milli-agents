@@ -312,7 +312,7 @@ def _released(config, folder: Path, but: str | None = None) -> dict[str, Any]:
     """What each slot's agent runs (but `but`'s): its current release, said in a line."""
     from .release import released_models
 
-    found = {name: chosen for name, chosen in released_models(config, folder).items() if name != but}
+    found = released_models(config, folder, but=but)
     for name, (_, number) in found.items():
         print(f"{name} runs the candidate of round {number}, released (series/{name})")
     return {name: model for name, (model, _) in found.items()}
