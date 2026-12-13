@@ -69,23 +69,46 @@ def test_a_candidate_identical_to_its_parent_gets_no_clear_difference(sample, tm
 
 
 def test_a_candidate_that_only_trades_more_often_does_not_win(sample):
-    # On the sample's own data, slot and first window: the parent holds half the worth; the
-    # candidate holds the same on average, a quarter and three quarters in turn, and pays for it.
+    # On the sample's own data and slot, in the week that rose most and the one that fell most:
+    # the parent holds half the worth; the candidate holds the same on average, a quarter and
+    # three quarters step by step in turn, on one paper account through the week as a round
+    # scores it. Its fees are in its blocks' scores, and it is not better. (Whether it loses in
+    # a week is chance: a quarter of the sample's 3% moves is more than its fees.)
+    from datetime import timedelta
+
     config = load_config(sample / "milli-agents.yaml")
     slot = config.optimize.slots["trader"]
     market = Market.pull(open_sources(config, sample))
     rounds = config.optimize.rounds
-    start, end = walk_forward(market.first("BTC-USD"), slot.env.step, slot.env.horizon, rounds, 1)[0].window
-    blocks = blocks_of(start, end, slot.env.step, slot.env.horizon)
-    steps = {"n": 0}
+    first = walk_forward(market.first("BTC-USD"), slot.env.step, slot.env.horizon, rounds, 1)[0].window[0]
+    week = timedelta(days=7)
+    weeks = []
+    while first + week + timedelta(hours=3) <= market.last("BTC-USD"):
+        weeks.append((first, first + week))
+        first += timedelta(days=1)
 
-    def busy(cases):
-        steps["n"] += 1
-        return [0.25 if steps["n"] % 2 else 0.75] * len(cases)
+    def moved(window):
+        bars = market.between("BTC-USD", window[0] - timedelta(hours=3), window[1])
+        return bars[-1].close / bars[0].close - 1
 
-    def scored(decide):
-        replay = sequential(decide, Stretch(market, "BTC-USD", start, end), slot, len(blocks))
-        return block_scores([replay], blocks)
+    falling, rising = min(weeks, key=moved), max(weeks, key=moved)
+    assert moved(falling) < 0 < moved(rising)
+    for start, end in (falling, rising):
+        blocks = blocks_of(start, end, slot.env.step, slot.env.horizon)
+        steps = {"n": 0}
 
-    verdict = compare(scored(lambda cases: [0.5] * len(cases)), scored(busy), slot.smallest_gain)
-    assert verdict.verdict != "better" and verdict.mean < 0
+        def busy(cases, steps=steps):
+            steps["n"] += 1
+            return [0.25 if steps["n"] % 2 else 0.75] * len(cases)
+
+        def replayed(decide, start=start, end=end):
+            return sequential(decide, Stretch(market, "BTC-USD", start, end), slot, 1)
+
+        half, often = replayed(lambda cases: [0.5] * len(cases)), replayed(busy)
+        assert steps["n"] == len(blocks)  # one decision a step: each block a step, as horizon = step
+        for replay in (half, often):  # every step's reward, its fees taken, is in a block
+            assert sum(block_scores([replay], blocks)) == pytest.approx(replay.accounts[0]["reward"])
+        assert often.accounts[0]["fees"] > 10 * half.accounts[0]["fees"] > 0
+        assert often.accounts[0]["turnover"] > 0.4 * len(blocks) > half.accounts[0]["turnover"]
+        verdict = compare(block_scores([half], blocks), block_scores([often], blocks), slot.smallest_gain)
+        assert verdict.verdict != "better", (start, verdict)

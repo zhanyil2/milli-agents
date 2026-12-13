@@ -15,7 +15,7 @@ import yaml
 from milli_agents.config import Rounds, load_config
 from milli_agents.journal import utc
 from milli_agents.market import Market
-from milli_agents.rounds import RoundsError, positions_of, run, walk_forward
+from milli_agents.rounds import RoundsError, describe, positions_of, run, walk_forward
 from milli_agents.targets import Job
 
 pytestmark = pytest.mark.portability
@@ -216,22 +216,111 @@ def test_running_the_series_again_continues_after_its_last_round(tmp_path):
 
 
 def test_a_window_whose_looks_are_used_is_not_trained_on(tmp_path):
-    config, folder = configured(tmp_path, rounds={"max": 3})
-    first = run(config, folder, tmp_path / "used", "trader", compute=Scripted(same))
-    assert first.rounds  # what round 1's window is
-    window = first.rounds[0]["times"]["window"]
-    root = json.loads((tmp_path / "used" / "series.json").read_text(encoding="utf-8"))["lineage_root"]
-    key = json.dumps(["trader", root, window[0], window[1]])
-    (tmp_path / "series").mkdir()
-    (tmp_path / "series" / "looks.json").write_text(
-        json.dumps({"format": "milli-agents looks, version 1", "used": {key: 10}}), encoding="utf-8"
-    )
-    (tmp_path / "series" / "series.json").write_text(
-        (tmp_path / "used" / "series.json").read_text(encoding="utf-8"), encoding="utf-8"
-    )
+    # Trying again in a new series does not start the count again: the looks are the
+    # configuration's, beside its series, whichever series takes them.
+    config, folder = configured(tmp_path, rounds={"max": 1}, gate={"looks": 2})
+    for name in ("first", "second"):
+        series = run(config, folder, tmp_path / "series" / name, "trader", compute=Scripted(same))
+        assert series.rounds[0]["verdict"]["look"] == (1 if name == "first" else 2)
     compute = Scripted(gains)
+    series = run(config, folder, tmp_path / "series" / "third", "trader", compute=compute)
+    assert compute.jobs == [] and series.stopped == "round 1's window has used its 2 looks"
+    used = json.loads((tmp_path / "series" / "looks.json").read_text(encoding="utf-8"))["used"]
+    assert list(used.values()) == [2]
+
+
+def test_a_relative_series_folder_gives_each_job_its_parent_by_a_whole_path(tmp_path, monkeypatch):
+    # A job runs in its own folder: a parent's path relative to where rounds was run would not
+    # be found there.
+    config, _ = configured(tmp_path, rounds={"max": 2})
+    monkeypatch.chdir(tmp_path)
+    compute = Scripted(lambda k, n: gains(k, n) if k == 1 else same(k, n))
+    series = run(config, Path("."), Path("series"), "trader", compute=compute)
+    assert [r["status"] for r in series.rounds] == ["done", "done"]
+    parent = Path(compute.jobs[1]["parent"])
+    assert parent.is_absolute() and (parent / "weights.txt").is_file()
+
+
+def test_a_failed_round_is_run_again_and_kept_on_record(tmp_path):
+    config, folder = configured(tmp_path, rounds={"max": 2})
+    run(config, folder, tmp_path / "series", "trader", compute=Scripted(lambda k, n: None))
+    compute = Scripted(same)
     series = run(config, folder, tmp_path / "series", "trader", compute=compute)
-    assert compute.jobs == [] and series.stopped == "round 1's window has used its 10 looks"
+    assert [j["seed"] for j in compute.jobs] == [1, 2]  # round 1 again, then round 2
+    assert [(r["round"], r["status"]) for r in series.rounds] == [(1, "done"), (2, "done")]
+    lineage = json.loads((tmp_path / "series" / "lineage.json").read_text(encoding="utf-8"))
+    assert [(r["round"], r["error"], r["kept"]) for r in lineage["failed"]] == [
+        (1, "TrainingError: planted", "rounds/001/failed-1")
+    ]
+    kept = tmp_path / "series" / "rounds" / "001" / "failed-1" / "out" / "failed.json"
+    assert json.loads(kept.read_text(encoding="utf-8"))["error"] == "TrainingError: planted"
+    assert "round 1 failed once and was run again: TrainingError: planted (its job is in rounds/001/failed-1)" in (
+        describe(tmp_path / "series")
+    )
+
+
+def test_a_failed_round_set_aside_is_recorded_even_when_the_rerun_is_refused(tmp_path):
+    # Round 2 fails; a rerun with another window is refused, but round 2's job folder, set
+    # aside as it began, is on record already.
+    config, folder = configured(tmp_path, rounds={"max": 2})
+    run(config, folder, tmp_path / "series", "trader", compute=Scripted(lambda k, n: same(k, n) if k == 1 else None))
+    other, _ = configured(tmp_path, rounds={"max": 2, "window": "3d"})
+    with pytest.raises(RoundsError, match="round 1 of the series ran on other times"):
+        run(other, folder, tmp_path / "series", "trader", compute=Scripted(same))
+    lineage = json.loads((tmp_path / "series" / "lineage.json").read_text(encoding="utf-8"))
+    assert [r["round"] for r in lineage["rounds"]] == [1]
+    assert [(r["round"], r["kept"]) for r in lineage["failed"]] == [(2, "rounds/002/failed-1")]
+    assert (tmp_path / "series" / "rounds" / "002" / "failed-1" / "out" / "failed.json").is_file()
+
+
+def test_a_series_continued_on_other_times_or_other_data_is_refused(tmp_path):
+    config, folder = configured(tmp_path, rounds={"max": 1})
+    run(config, folder, tmp_path / "series", "trader", compute=Scripted(same))
+    config, folder = configured(tmp_path, rounds={"max": 2, "window": "3d"})
+    with pytest.raises(RoundsError, match="round 1 of the series ran on other times"):
+        run(config, folder, tmp_path / "series", "trader", compute=Scripted(same))
+    config, folder = configured(tmp_path, rounds={"max": 2})
+    config.data["market"] = type(config.data["market"]).model_validate(
+        {"adapter": "synthetic", "seed": 4, "bars": 1440, "assets": {"BTC-USD": 95000}}
+    )
+    compute = Scripted(same)
+    with pytest.raises(RoundsError, match="the data round 1 of the series ran on has changed"):
+        run(config, folder, tmp_path / "series", "trader", compute=compute)
+    assert compute.jobs == []
+
+
+def test_a_best_candidate_changed_since_its_verdict_is_refused(tmp_path):
+    config, folder = configured(tmp_path, rounds={"max": 1})
+    run(config, folder, tmp_path / "series", "trader", compute=Scripted(gains))
+    (tmp_path / "series" / "rounds" / "001" / "job" / "out" / "candidate" / "weights.txt").write_text("other")
+    config, folder = configured(tmp_path, rounds={"max": 2})
+    with pytest.raises(RoundsError, match="round 1's candidate .* has changed since the gate judged it"):
+        run(config, folder, tmp_path / "series", "trader", compute=Scripted(same))
+
+
+def test_a_window_too_short_for_round_two_is_said_before_round_one_trains(tmp_path):
+    config, folder = configured(tmp_path, rounds={"max": 2, "window": "8h"})
+    compute = Scripted(same)
+    with pytest.raises(RoundsError, match="round 2 has 0 steps .* Make rounds.window longer"):
+        run(config, folder, tmp_path / "series", "trader", compute=compute)
+    assert compute.jobs == []
+
+
+def test_stopping_the_rounds_stops_the_running_job(tmp_path):
+    class Interrupted(Scripted):
+        stopped: list = []
+
+        def wait(self, job, timeout=None):
+            raise KeyboardInterrupt
+
+        def stop(self, job):
+            self.stopped.append(job.folder)
+
+    config, folder = configured(tmp_path, rounds={"max": 1})
+    compute = Interrupted(same)
+    with pytest.raises(KeyboardInterrupt):
+        run(config, folder, tmp_path / "series", "trader", compute=compute)
+    assert [f.name for f in compute.stopped] == ["job"]
 
 
 def test_a_folder_of_something_else_or_another_series_is_refused(tmp_path):

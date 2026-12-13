@@ -20,7 +20,7 @@ from milli_agents.gate import (
     provable,
     trading_spread,
 )
-from milli_agents.journal import utc
+from milli_agents.journal import stamp, utc
 from milli_agents.market import Market, MarketError
 from milli_agents.sources import Bar
 from milli_rl.scoring import Decision, Scores, Stretch, block_scores, block_steps, blocks_of, sequential
@@ -47,8 +47,9 @@ def slot(horizon: str = "4h", fees: float = 5.0) -> Ppo:
 
 
 def scored(decide, market: Market, start, end, on: Ppo):
+    """As a round scores a slot that trades: one paper account through the window, in blocks."""
     blocks = blocks_of(start, end, on.env.step, on.env.horizon)
-    replay = sequential(decide, Stretch(market, "AAA", start, end), on, accounts=len(blocks))
+    replay = sequential(decide, Stretch(market, "AAA", start, end), on, accounts=1)
     return block_scores([replay], blocks)
 
 
@@ -72,26 +73,45 @@ def test_a_block_is_a_horizon_rounded_up_to_whole_steps():
         blocks_of(START, START + 3 * HOUR, "1h", "4h")
 
 
-def test_a_replayed_block_adds_its_accounts_and_a_single_states_block_takes_its_mean():
-    blocks = blocks_of(START, START + 8 * HOUR, "1h", "4h")
-    rows = [
-        {"start": "2026-01-05T00:00:00Z", "end": "2026-01-05T04:00:00Z", "reward": 0.5},
-        {"start": "2026-01-05T04:00:00Z", "end": "2026-01-05T08:00:00Z", "reward": -0.25},
-    ]
-    one = Scores("sequential replay", [0.5, -0.25], [], rows)
-    two = Scores("sequential replay", [0.25, 0.25], [], [dict(rows[0], reward=0.25), dict(rows[1], reward=0.25)])
-    assert block_scores([one, two], blocks) == [0.75, 0.0]  # every asset of a block together
+def test_a_replayed_block_adds_its_step_rewards_and_a_single_states_block_takes_its_mean():
+    # One paper account through the window, cut into blocks: a block's score is the step rewards
+    # of the decisions made in it, every asset's together, and 0 once the account trades no more.
+    blocks = blocks_of(START, START + 12 * HOUR, "1h", "4h")
+
+    def replay(rewards):
+        decisions = [Decision(stamp(START + n * HOUR), 0.0, 1.0, 1.0, reward) for n, reward in enumerate(rewards)]
+        row = {"start": stamp(START), "end": stamp(START + 12 * HOUR), "reward": sum(rewards)}
+        return Scores("sequential replay", [sum(rewards)], decisions, [row])
+
+    one = replay([0.25, 0.25, 0.0, -0.5, 0.125, 0.125, 0.125, 0.125])  # its account ends after 8 steps
+    two = replay([0.5] * 12)
+    assert block_scores([one], blocks) == [0.0, 0.5, 0.0]
+    assert block_scores([one, two], blocks) == [2.0, 2.5, 2.0]
     decisions = [
         Decision("2026-01-05T00:00:00Z", 0.0, "long", 1.0, 1.0),
         Decision("2026-01-05T03:00:00Z", 0.0, "long", 1.0, 0.0),
-        Decision("2026-01-05T09:00:00Z", 0.0, "long", 1.0, 5.0),  # after the window: in no block
+        Decision("2026-01-05T13:00:00Z", 0.0, "long", 1.0, 5.0),  # after the window: in no block
     ]
-    assert block_scores([Scores("single states", [1.0, 0.0, 5.0], decisions)], blocks) == [0.5, None]
+    assert block_scores([Scores("single states", [1.0, 0.0, 5.0], decisions)], blocks) == [0.5, None, None]
     with pytest.raises(MarketError, match="cannot be mixed"):
         block_scores([one, Scores("single states", [1.0], decisions[:1])], blocks)
-    off = Scores("sequential replay", [0.5], [], [dict(rows[0], end="2026-01-05T03:00:00Z")])
-    with pytest.raises(MarketError, match="is not one of the blocks"):
-        block_scores([off], blocks)
+
+
+def test_a_replay_that_is_not_one_account_through_the_window_is_refused():
+    blocks = blocks_of(START, START + 12 * HOUR, "1h", "4h")
+
+    def replay(hours, start=START, end=START + 12 * HOUR):
+        decisions = [Decision(stamp(START + n * HOUR), 0.0, 1.0, 1.0, 0.1) for n in hours]
+        row = {"start": stamp(start), "end": stamp(end), "reward": 0.1 * len(decisions)}
+        return Scores("sequential replay", [row["reward"]], decisions, [row])
+
+    with pytest.raises(MarketError, match="is one paper account from 2026-01-05T00:00:00Z to 2026-01-05T12:00:00Z"):
+        block_scores([replay(range(8), end=START + 8 * HOUR)], blocks)
+    with pytest.raises(MarketError, match="does not decide at the window's start"):
+        block_scores([replay(range(1, 12))], blocks)
+    with pytest.raises(MarketError, match="left a block without a decision and then decided again"):
+        block_scores([replay([0, 1, 2, 3, 8, 9])], blocks)
+    assert block_scores([replay(range(6))], blocks) == pytest.approx([0.4, 0.2, 0.0])  # it stopped in block 2
 
 
 # ------------------------------------------------------------------------ verdicts
@@ -137,7 +157,7 @@ def test_a_candidate_that_only_trades_more_often_does_not_win():
     parent = scored(always(0.5), market, OPEN, end, on)
     steps = {"n": 0}
 
-    def busy(cases):  # every account is asked once a step, all together
+    def busy(cases):  # asked once a step
         steps["n"] += 1
         return [0.25 if steps["n"] % 2 else 0.75] * len(cases)
 
@@ -206,7 +226,64 @@ def test_how_two_versions_would_spread_is_read_from_the_market_alone():
     assert answers_spread([[1.0, 1.0], []]) == math.inf  # one block with episodes
 
 
+def test_a_window_is_judged_by_a_full_long_scored_as_the_gate_scores():
+    from milli_agents.config import Gate
+    from milli_agents.rounds import can_prove
+
+    market, on = wavy(), slot()
+    window = (OPEN, OPEN + 168 * HOUR)
+    could, blocks = can_prove(market, "AAA", on, window, Gate(), "trader")
+    long = scored(always(1.0), market, *window, on)
+    assert blocks == len(long) == 42
+    assert could == pytest.approx(provable(trading_spread(long), 42))
+
+
 # ----------------------------------------------------------------------- looks
+
+
+def test_rounds_run_at_once_lose_no_look(tmp_path):
+    # Four processes take 25 looks each from one file, as rounds of four slots run at once would.
+    import subprocess
+    import sys
+
+    take = (
+        "import sys; from milli_agents.gate import Looks; looks = Looks(sys.argv[1], 1000)\n"
+        "for _ in range(25): looks.take('trader', 'base', 'a', 'b')"
+    )
+    running = [subprocess.Popen([sys.executable, "-c", take, str(tmp_path / "looks.json")]) for _ in range(4)]
+    assert [p.wait(120) for p in running] == [0, 0, 0, 0]
+    assert Looks(tmp_path / "looks.json", 1000).used("trader", "base", "a", "b") == 100
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["looks.json"]  # no lock or half-written file left
+
+
+def test_looks_are_read_only_under_the_lock(tmp_path):
+    # Windows refuses to replace a file another process is reading: a read waits for the lock.
+    import threading
+    import time
+
+    from milli_agents.gate import _locked
+
+    looks = Looks(tmp_path / "looks.json")
+    looks.take("trader", "base", "a", "b")
+    seen = []
+    with _locked(tmp_path / "looks.json.lock"):
+        reader = threading.Thread(target=lambda: seen.append(looks.used("trader", "base", "a", "b")))
+        reader.start()
+        time.sleep(0.3)
+        assert reader.is_alive() and seen == []
+    reader.join(10)
+    assert seen == [1]
+
+
+def test_a_lock_left_by_a_process_that_died_is_taken_after_a_while(tmp_path):
+    import os
+    import time
+
+    lock = tmp_path / "looks.json.lock"
+    lock.write_text("12345")
+    os.utime(lock, (time.time() - 600, time.time() - 600))
+    assert Looks(tmp_path / "looks.json").take("trader", "base", "a", "b") == 1
+    assert not lock.exists()
 
 
 def test_a_window_has_ten_looks_and_a_new_window_starts_a_new_count(tmp_path):

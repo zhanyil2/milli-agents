@@ -123,6 +123,26 @@ def test_a_running_job_can_be_stopped(tmp_path):
     assert local.status(job) == "stopped" and time.monotonic() - started < 30
 
 
+def test_a_relative_python_path_still_leads_to_the_package_from_the_job_folder(tmp_path, monkeypatch):
+    # A development setup that runs with PYTHONPATH=src: the job runs in its own folder.
+    import os
+
+    import milli_rl
+
+    source = Path(milli_rl.__file__).resolve().parents[1]
+    monkeypatch.chdir(source.parent)
+    monkeypatch.setenv("PYTHONPATH", source.name)
+
+    class Says(Local):
+        def command(self, folder):
+            return [self.python, "-c", "import os, milli_rl; print(os.environ['PYTHONPATH'])"]
+
+    local = Says()
+    job = local.submit(job_folder(tmp_path))
+    local.wait(job, 60)
+    assert local.logs(job).strip() == os.path.abspath(source.name)
+
+
 def test_a_job_that_ends_without_its_blocks_has_failed(tmp_path):
     class Quiet(Local):
         def command(self, folder):
@@ -158,6 +178,11 @@ def test_a_policy_round_runs_as_a_process_and_is_judged_on_its_blocks(tmp_path):
     assert (out / "candidate" / "policy.onnx").is_file()
     record = json.loads((out / "round.json").read_text(encoding="utf-8"))
     assert record["parent"] == "base" and record["algo"] == "ppo"
+    window = json.loads((out.parent / "job.json").read_text(encoding="utf-8"))["parts"]["scoring"]
+    for side in ("parent", "candidate"):  # one paper account through the window, cut into the blocks
+        accounts = record["scores"][side]["sequential"]["accounts"]
+        assert [(a["start"], a["end"]) for a in accounts] == [tuple(window)]
+        assert sum(blocks[side]) == pytest.approx(accounts[0]["reward"])
     assert series.rounds[0]["verdict"]["verdict"] in ("better", "no_clear_difference", "worse")
     assert not (out / "patterns.json").exists()  # a policy trains on stretches, not weighted episodes
 

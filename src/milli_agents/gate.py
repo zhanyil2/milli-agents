@@ -5,13 +5,14 @@ It takes the improvement-loop plan's rules 5 to 8 over to trading slots:
 - **Blocks** (rule 5). Parent and candidate are compared on the same blocks of time of the
   scoring window, each at least a horizon long and with every asset of it together
   (`milli_rl.scoring.blocks_of`, `block_scores`). A slot that trades is scored by sequential
-  replay, one paper account a block, so its own turnover, fees and drawdown count; one that does
-  not trade is scored by the mean reward of its single states in each block.
+  replay on one paper account through the window, cut into blocks, so its own turnover, fees and
+  drawdown count; one that does not trade is scored by the mean reward of its single states in
+  each block.
 - **A paired bootstrap** of the blocks' differences, 10,000 resamples, gives the mean gain and
   an interval.
 - **Looks** (rule 6). Every comparison on a window uses one of its ten looks, and every look's
   interval is at 0.05/10. The looks are counted per slot, base model and scoring window
-  (`Looks`); an eleventh is refused.
+  (`Looks`), in one file for every series of a configuration; an eleventh is refused.
 - **Verdicts** (rule 8): `better` when the interval's lower bound is above 0 and the mean gain
   reaches the slot's `smallest_gain`; `worse` when its upper bound is below 0; `not_comparable`
   when the two were not scored on the same blocks, there are fewer than two, or the window's
@@ -30,14 +31,19 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
+import time
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import NormalDist
 from typing import Any
 
 from milli_rl.scoring import add, mean
+
+from .market import MarketError
 
 VERDICTS = ("better", "no_clear_difference", "worse", "not_comparable")
 ALPHA = 0.05  # spread over the looks of a window
@@ -169,8 +175,10 @@ def answers_spread(ranges: Sequence[Sequence[float]], disagreement: float = DISA
 
 
 class Looks:
-    """The looks used per slot, base model and scoring window, kept in a file of the series.
-    A look is used by each comparison on a window; a window has `looks` of them."""
+    """The looks used per slot, base model and scoring window, kept in a file of the
+    configuration's (`series/looks.json`). A look is used by each comparison on a window; a
+    window has `looks` of them. Taking one holds a lock file beside it, so that rounds of two
+    slots run at once do not lose a look."""
 
     def __init__(self, path: Path, looks: int = LOOKS):
         self.path = Path(path)
@@ -189,16 +197,53 @@ class Looks:
         return json.dumps([slot, base, start, end])
 
     def used(self, slot: str, base: str, start: str, end: str) -> int:
-        return self._read().get(self.key(slot, base, start, end), 0)
+        if not self.path.exists():
+            return 0
+        with _locked(self._lock):  # never read while another process replaces it (Windows refuses that)
+            return self._read().get(self.key(slot, base, start, end), 0)
+
+    @property
+    def _lock(self) -> Path:
+        return self.path.with_name(self.path.name + ".lock")
 
     def take(self, slot: str, base: str, start: str, end: str) -> int | None:
         """Use the next look on the window, and say which it is; None when all are used."""
-        used = self._read()
-        key = self.key(slot, base, start, end)
-        if used.get(key, 0) >= self.looks:
-            return None
-        used[key] = used.get(key, 0) + 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"format": LOOKS_FORMAT, "used": dict(sorted(used.items()))}
-        self.path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        return used[key]
+        with _locked(self._lock):
+            used = self._read()
+            key = self.key(slot, base, start, end)
+            if used.get(key, 0) >= self.looks:
+                return None
+            used[key] = used.get(key, 0) + 1
+            data = {"format": LOOKS_FORMAT, "used": dict(sorted(used.items()))}
+            writing = self.path.with_name(f"{self.path.name}.{os.getpid()}.writing")  # a crash leaves it whole
+            writing.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            writing.replace(self.path)
+            return used[key]
+
+
+@contextmanager
+def _locked(lock: Path, wait: float = 120.0):
+    """Hold `lock`, a file made only if it is not there, while the block runs. One older than
+    `wait` seconds is taken to be left by a process that died, and removed."""
+    ends = time.monotonic() + wait
+    while True:
+        try:
+            handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > wait:
+                    lock.unlink()
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() > ends:
+                raise MarketError(f"{lock} has been held for {wait:g} seconds: is another rounds running?") from None
+            time.sleep(0.05)
+    try:
+        os.write(handle, str(os.getpid()).encode())
+        os.close(handle)
+        yield
+    finally:
+        lock.unlink(missing_ok=True)

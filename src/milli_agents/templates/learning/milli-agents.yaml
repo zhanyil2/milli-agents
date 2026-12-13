@@ -43,5 +43,5 @@ optimize:
       answers: [long, flat, short]
       reward: [{fn: pnl_net}]
       env: {step: 3h, horizon: 3h, fees_bps: 5, slippage_bps: 2, bars_shown: 1, items_shown: 1}
-      smallest_gain: 0.005           # half a percent of the account a block of 3 hours
+      smallest_gain: 0.006           # 0.6% of the account a block of 3 hours
       params: {lora_r: 8, lora_alpha: 16, learning_rate: 0.003, steps: 100, states_per_step: 32}

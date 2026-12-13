@@ -295,9 +295,12 @@ def block_steps(step: str, horizon: str) -> int:
 
 def blocks_of(start: Any, end: Any, step: str, horizon: str) -> list[tuple[datetime, datetime]]:
     """A scoring window cut into the blocks of time that the gate compares by (rule 5 of the
-    improvement-loop plan): as many as fit whole, each at least a horizon long, so that no
-    decision's outcome reaches into the next block, and the steps shared out as `accounts_of`
-    shares them. A sequential replay with one paper account a block has the same parts."""
+    improvement-loop plan): as many as fit whole, each at least a horizon long (rounded up to
+    whole steps), and the steps shared out as `accounts_of` shares them. A sequential replay's
+    step rewards stay inside their step, so its blocks share no reward. A single state's reward
+    reads the prices of a horizon after it, which for a decision late in a block reach into the
+    next one: neighbouring blocks then share prices, and the interval of a slot that does not
+    trade is somewhat narrower than it should be."""
     start, end = moment_of(start, "a scoring window's start"), moment_of(end, "a scoring window's end")
     count = ((end - start) // timedelta(seconds=seconds(step))) // block_steps(step, horizon)
     if count < 1:
@@ -308,33 +311,48 @@ def blocks_of(start: Any, end: Any, step: str, horizon: str) -> list[tuple[datet
 
 
 def block_scores(scores: Sequence[Scores], blocks: Sequence[tuple[datetime, datetime]]) -> list[float | None]:
-    """Each block's score, every asset's scores of it together (one `Scores` an asset): for
-    sequential replays, the step rewards of the block's paper accounts added up; for single
-    states, the mean reward of the decisions made in the block. None for a block that no
-    decision fell in. A paper account that is not one of the blocks is refused."""
+    """Each block's score, every asset's scores of it together (one `Scores` an asset), from the
+    decisions made in it. For a sequential replay, in which the policy trades one paper account
+    through the whole window, its step rewards in the block added up: its own turnover and fees
+    count, at the block's edges too, and a block it no longer traded in (its account worth
+    nothing) scores 0. For single states, the mean reward of the block's decisions, and None for
+    a block that none fell in."""
     if not scores:
         raise MarketError("there are no scores to cut into blocks")
     replayed = {bool(s.accounts) for s in scores}
     if len(replayed) != 1:
         raise MarketError("a block is scored one way: sequential replays and single states cannot be mixed")
-    starts = [stamp(a) for a, _ in blocks]
-    ends = [b for _, b in blocks]
+    starts = [a for a, _ in blocks]
     sums: list[list[float]] = [[] for _ in blocks]
     for its in scores:
         if its.accounts:
-            for row in its.accounts:
-                if row["start"] not in starts or stamp(ends[starts.index(row["start"])]) != row["end"]:
-                    raise MarketError(f"a paper account from {row['start']} to {row['end']} is not one of the blocks")
-                sums[starts.index(row["start"])].append(row["reward"])
-        else:
-            for decision in its.decisions:
-                at = utc(decision.at)
-                n = bisect.bisect_right([a for a, _ in blocks], at) - 1
-                if 0 <= n and at < ends[n]:
-                    sums[n].append(decision.reward)
+            _covers(its, blocks)
+        for decision in its.decisions:
+            at = utc(decision.at)
+            n = bisect.bisect_right(starts, at) - 1
+            if 0 <= n and at < blocks[n][1]:
+                sums[n].append(decision.reward)
     if replayed == {True}:
-        return [add(values) if values else None for values in sums]
+        return [add(values) if values else 0.0 for values in sums]
     return [mean(values) if values else None for values in sums]
+
+
+def _covers(replay: Scores, blocks: Sequence[tuple[datetime, datetime]]) -> None:
+    """Refuse a sequential replay that is not one paper account through the blocks' window,
+    deciding from its first moment, and that leaves a block without a decision but at its end
+    (once its account is worth nothing, it decides no more)."""
+    window = (stamp(blocks[0][0]), stamp(blocks[-1][1]))
+    if [(row["start"], row["end"]) for row in replay.accounts] != [window]:
+        spans = ", ".join(f"{row['start']} to {row['end']}" for row in replay.accounts)
+        raise MarketError(
+            f"a replay to cut into blocks is one paper account from {window[0]} to {window[1]}, not {spans}"
+        )
+    if not replay.decisions or utc(replay.decisions[0].at) != blocks[0][0]:
+        raise MarketError(f"the replay does not decide at the window's start, {window[0]}")
+    starts = [a for a, _ in blocks]
+    decided = {bisect.bisect_right(starts, utc(d.at)) - 1 for d in replay.decisions}
+    if decided != set(range(max(decided) + 1)):
+        raise MarketError("the replay left a block without a decision and then decided again")
 
 
 def sequential(decide: Decide, stretch: Stretch, slot: Any, accounts: int = 20) -> Scores:
@@ -409,12 +427,13 @@ def kept_share(account: Mapping[str, Any], state: Mapping[str, Any]) -> float:
 @dataclass(frozen=True)
 class Difference:
     """A candidate's units less its parent's, unit by unit: the mean and a 95% interval by
-    resampling the units with replacement."""
+    resampling the units with replacement; no interval (None) from a single unit, such as the
+    one paper account a round replays through its window."""
 
     units: int
     mean: float
-    low: float
-    high: float
+    low: float | None
+    high: float | None
 
     def as_data(self) -> dict[str, Any]:
         return {"units": self.units, "mean": self.mean, "low": self.low, "high": self.high}
@@ -427,7 +446,9 @@ def paired(parent: Sequence[float], candidate: Sequence[float], resamples: int =
         raise MarketError(f"a paired comparison needs the same units on both sides: {len(parent)} and {len(candidate)}")
     resamples = count_of(resamples, "resamples", 100)
     diffs = [c - p for p, c in zip(parent, candidate, strict=True)]
-    rng = random.Random(seed)
     n = len(diffs)
+    if n == 1:  # resampling one unit gives it back every time: no interval
+        return Difference(1, diffs[0], None, None)
+    rng = random.Random(seed)
     means = sorted(add([diffs[rng.randrange(n)] for _ in range(n)]) / n for _ in range(resamples))
     return Difference(n, mean(diffs), means[int(0.025 * resamples)], means[int(0.975 * resamples) - 1])

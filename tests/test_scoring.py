@@ -278,6 +278,8 @@ def test_a_paired_comparison_resamples_the_units():
     assert paired([0.0] * 40, [1.0] * 20 + [-1.0] * 20, seed=2) == mixed  # the seed fixes it
     with pytest.raises(MarketError, match="the same units on both sides"):
         paired([1.0], [1.0, 2.0])
+    one = paired([0.5], [0.75])  # one unit, such as a round's one paper account: no interval
+    assert (one.units, one.mean, one.low, one.high) == (1, 0.25, None, None)
     with pytest.raises(MarketError):
         paired([], [])
 

@@ -67,6 +67,8 @@ class Local:
         if not (folder / "job.json").is_file():
             raise TargetError(f"{folder} holds no job.json")
         env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        if env.get("PYTHONPATH"):  # the job runs in its own folder: a relative entry would lead elsewhere
+            env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in env["PYTHONPATH"].split(os.pathsep) if p)
         with open(folder / "job.log", "wb") as log:
             process = subprocess.Popen(
                 self.command(folder),

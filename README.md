@@ -59,7 +59,7 @@ flowchart TB
     linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
-One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned: the gate compares a candidate with its parent today, and its paper period and release come in RL-7b. Each round starts from the best model so far and practises most where the last one lost.
+One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned: the gate compares a candidate with its parent today, and its paper period and release come in RL-7b. Each round starts from the best model so far; a language-model slot practises most where its parent lost in the round's training episodes.
 
 | Step | What it adds | |
 |---|---|---|
@@ -510,7 +510,7 @@ Every round writes `round.json`: the slot, its parent (`base`, or the parent's f
 - **single states**: each scoring episode on its own, the answer's reward as the slot's rewards give it;
 - **sequential replay**: the scoring stretch cut into 20 paper accounts that start from cash, each run step by step through the environment, the model asked with the position its own decisions left, so that costs and turnover count. Answers that keep, or that mean nothing, hold what is held.
 
-The record lists the candidate's gain on each, per episode or account, with a 95% interval by resampling. It is a diagnosis: the gate that decides is in [Rounds and the gate](#rounds-and-the-gate). A candidate is written as safetensors (an adapter for a language model; for a policy, `policy.safetensors`, with SAC's learned entropy coefficient, and `policy.json`), and a policy also as `policy.onnx`; never as a pickle. `policy.onnx` is what the agent runtime runs: its input is a state's `milli_rl.features.vector`, float32 `[1, size]`, its output the share, `[1, 1]`, its opset 18, and its metadata names the features' version (`features_version`). It is checked with onnxruntime against the policy on made-up states, small and large; a file that answers otherwise is removed and the round stops.
+The record lists the candidate's gain on each, per episode or account, with a 95% interval by resampling (none from a single account, as `rounds` replays one through the window: its gate's blocks give the interval). It is a diagnosis: the gate that decides is in [Rounds and the gate](#rounds-and-the-gate). A candidate is written as safetensors (an adapter for a language model; for a policy, `policy.safetensors`, with SAC's learned entropy coefficient, and `policy.json`), and a policy also as `policy.onnx`; never as a pickle. `policy.onnx` is what the agent runtime runs: its input is a state's `milli_rl.features.vector`, float32 `[1, size]`, its output the share, `[1, 1]`, its opset 18, and its metadata names the features' version (`features_version`). It is checked with onnxruntime against the policy on made-up states, small and large; a file that answers otherwise is removed and the round stops.
 
 A round refuses parts that do not follow one another in time: validation must start a horizon after the last training episode (and the last replayed one), and scoring a horizon after the last validation episode, as `slices` cuts them, since an episode's reward reads the prices of a horizon after it. Pattern-report `weights` are for a language-model slot; a policy slot refuses them. A round also refuses a `role` the agent runtime would not run the slot in: a policy for an analyst, or grpo for the trader. A step whose loss is no longer a finite number stops the round, with the step.
 
@@ -530,14 +530,14 @@ milli-agents series learn/series/trader
 
 ```text
 round 1: scored 2026-01-19T03:00:00Z to 2026-01-26T03:00:00Z, from base
-  no_clear_difference: the gain 0.00780411 a block could be -0.000764571 at 99.5%: not shown above 0
-  56 blocks, look 1; smallest gain 0.005, the window could prove 0.00269076
+  no_clear_difference: the gain 0.00845877 a block could be -0.00756511 at 99.5%: not shown above 0
+  56 blocks, look 1; smallest gain 0.006, the window could prove 0.00508986
 round 2: scored 2026-01-26T03:00:00Z to 2026-02-02T03:00:00Z, from base
   no_clear_difference: the gain 0 a block could be 0 at 99.5%: not shown above 0
-  56 blocks, look 1; smallest gain 0.005, the window could prove 0.00279541
+  56 blocks, look 1; smallest gain 0.006, the window could prove 0.00412561
 round 3: scored 2026-02-02T03:00:00Z to 2026-02-09T03:00:00Z, from base
-  better: gains 0.0134257 a block, at least 0.0036248 at 99.5%
-  56 blocks, look 1; smallest gain 0.005, the window could prove 0.00276899
+  better: gains 0.019341 a block, at least 0.00357727 at 99.5%
+  56 blocks, look 1; smallest gain 0.006, the window could prove 0.00440084
 best so far: round 3, rounds/003/job/out/candidate
 stopped: rounds.max: 3 rounds have run
 ```
@@ -546,7 +546,7 @@ Round 2 kept its parent's weights (no checkpoint did better on its validation sl
 
 **Walk forward.** The first round trains on `rounds.first` of the data (14 days unless given) and is scored on the next `rounds.window` (7 days); each later round trains on what came since the last round's window began, replays everything older as `replay_share` of each batch, and is scored on the next window. The last `rounds.validation` (0.2) of a round's new time chooses the checkpoint. A gap of one horizon, rounded up to whole steps, comes before the validation part and before the window, so no reward a part learns from reads a later part's prices. Each round starts from the best so far: the base, until a candidate is `better`.
 
-**The gate.** Parent and candidate are scored on the same blocks of the window: each block a horizon long, rounded up to whole steps. A slot that trades is scored by sequential replay with one paper account a block, so its own turnover, fees and drawdown count, and a block's score is its account's rewards added up. A slot that does not trade is scored by the mean reward of its decisions in each block. A paired bootstrap of the blocks' differences (10,000 resamples, `gate.resamples`) gives the verdict:
+**The gate.** Parent and candidate are scored on the same blocks of the window: each block a horizon long, rounded up to whole steps. A slot that trades is scored by sequential replay on one paper account through the window, so its own turnover, fees and drawdown count, and a block's score is the account's step rewards in it added up (0 once the account is worth nothing). A slot that does not trade is scored by the mean reward of its decisions in each block. A paired bootstrap of the blocks' differences (10,000 resamples, `gate.resamples`) gives the verdict:
 
 | Verdict | When |
 |---|---|
@@ -555,11 +555,11 @@ Round 2 kept its parent's weights (no checkpoint did better on its validation sl
 | `not_comparable` | the two were not scored on the same blocks, fewer than two blocks have scores, or the window's looks are used |
 | `no_clear_difference` | anything else |
 
-A window allows ten comparisons (`gate.looks`), each at 0.05/10, so that trying again until something looks better does not pass the gate: the looks are counted per slot, base model and window, and an eleventh is refused. `smallest_gain` is set on the slot, in the units of its score: 0.001 a block (a tenth of a percent of the account) for a slot that trades unless given, 0.02 for one that does not. A candidate identical to its parent differs by 0 in every block and is never `better`; one that only trades more often pays fees in every block and is not `better` either.
+A window allows ten comparisons (`gate.looks`), each at 0.05/10, so that trying again until something looks better does not pass the gate: the looks are counted per slot, base model and window in `series/looks.json` beside the configuration, for every series of it (a new series on the same windows does not start the count again; rounds of two slots may run at once), and an eleventh is refused. `smallest_gain` is set on the slot, in the units of its score: 0.001 a block (a tenth of a percent of the account) for a slot that trades unless given, 0.02 for one that does not. A candidate identical to its parent differs by 0 in every block and is never `better`. One that only trades more often pays its fees in its blocks' scores: on the sample's data, holding a quarter and three quarters in turn against a parent that holds half is not `better` in the week that rose most or in the one that fell most (Milestone 1's test).
 
 **Before a round trains**, it works out from the market alone the smallest gain its window could show at 80% power, if the two versions disagreed on `gate.disagreement` (8%) of their decisions. When that is more than `smallest_gain`, the series stops with "collect more data first": make `rounds.window` longer, or `smallest_gain` larger. The series also stops at `rounds.max` rounds, after `stop_after_no_gain` rounds in a row without `better` (2), when the data ends before the next window and a horizon after it, and when a round's job fails, with the job's own error.
 
-**The series folder** (`series/<slot>` beside the configuration unless `--series` names one) keeps `series.json` (what is trained, from which base, on which asset), `lineage.json` (each round's times, parent, candidate with its digest, verdict, and what its window could prove; the best so far; why the series stopped), `looks.json`, and each round's job under `rounds/`. Running `rounds` again continues after the last round, so raising `rounds.max` adds rounds to a series. A folder that holds another series (another slot, algorithm, base or asset) is refused.
+**The series folder** (`series/<slot>` beside the configuration unless `--series` names one) keeps `series.json` (what is trained, from which base, on which asset), `lineage.json` (each round's times, its data's digest, parent, candidate with its digest, verdict, and what its window could prove; the best so far; why the series stopped; failed rounds), and each round's job under `rounds/`. Running `rounds` again continues after the last round, so raising `rounds.max` adds rounds to a series; a round whose job failed is run again, its failure kept under `failed` and its job folder as `rounds/NNN/failed-1`, and `series` says so. A folder that holds another series (another slot, algorithm, base or asset) is refused, and so is a series continued on other times (`rounds.first`, `window` or `validation`, the slot's step or horizon, or where the data starts changed) or other data for a round it ran, or whose best candidate changed since the gate judged it. Stopping `rounds` (Ctrl+C) stops the running job too.
 
 **Each round is a job**, the contract every compute target runs: a folder with `job.json` (the slot's settings, the parts of time, the base, the parent by path and digest, the seed and the blocks) and `market.jsonl` (the market up to the window's end and a horizon after, nothing later, checked against its digest), run as `python -m milli_rl.job <folder>`. It writes `out/round.json` and `out/candidate` as a round from Python does, `out/blocks.json` with the parent's and the candidate's score in each block, and, for a language-model slot, `out/patterns.json`: the parent's pattern report on the training episodes, whose losing slices the round sampled twice as often. A job that fails writes `out/failed.json`. The `local` target runs it as a process of its own beside your own; a target can be asked to `submit`, give a job's `status` and `logs`, `stop` it and `fetch` what it wrote. The other targets (`milli`, `docker`, `aws`, `azure`, `gcp`) come in later steps, and naming one refuses the rounds with the step that builds it.
 

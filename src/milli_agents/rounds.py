@@ -20,9 +20,11 @@ candidate's score in each block of the window. A failed job stops the series and
 window cannot prove the slot's `smallest_gain`: collect more data first.
 
 **The series folder** keeps everything: `series.json` (what is trained, from which base, on
-which asset), `lineage.json` (every round: its times, parent, candidate and verdict, the best
-so far, and why the series stopped), `looks.json`, and each round's job folder under `rounds/`.
-Running the series again continues it after its last round.
+which asset), `lineage.json` (every round: its times, its data's digest, parent, candidate and
+verdict, the best so far, why the series stopped, and failed rounds), and each round's job
+folder under `rounds/`. Running the series again continues it after its last round, and runs a
+failed round again; a series continued on other times or other data is refused. The looks are
+the configuration's (`series/looks.json` beside it), for every series of it.
 """
 
 from __future__ import annotations
@@ -145,7 +147,7 @@ def can_prove(market: Market, asset: str, slot: Any, window: Span, gate: Any, ro
 
     blocks = blocks_of(window[0], window[1], slot.env.step, slot.env.horizon)
     if trades(slot):
-        long = sequential(lambda cases: [1.0] * len(cases), Stretch(market, asset, *window), slot, len(blocks))
+        long = sequential(lambda cases: [1.0] * len(cases), Stretch(market, asset, *window), slot, 1)
         spread = trading_spread(block_scores([long], blocks), gate.disagreement)
     else:
         from milli_rl.rewards import every_answer
@@ -280,7 +282,8 @@ def run(
     slot's compute target (for tests); `told` hears a line as each round starts and ends."""
     from .sources import open_sources
 
-    folder, series = Path(folder), Path(series)
+    # Absolute, as a job runs in its own folder and reads its parent's path from job.json.
+    folder, series = Path(folder).resolve(), Path(series).resolve()
     learns = _what_learns(config, folder, slot_name)
     slot, agent = learns["slot"], learns["agent"]
     optimize = config.optimize
@@ -323,12 +326,19 @@ def run(
         "best": None,
         "stopped": None,
     }
-    looks = Looks(series / "looks.json", optimize.gate.looks)
+    # Shared by every series of the configuration: a new series on the same windows does not
+    # start the count again.
+    looks = Looks(folder / "series" / "looks.json", optimize.gate.looks)
     rounds_settings: Rounds = optimize.rounds
     gain = smallest_gain(slot)
     last_known = market.last(asset)
     gap = timedelta(seconds=seconds(slot.env.horizon))
-    done = [r for r in lineage["rounds"] if r["status"] == "done"]
+    if lineage["rounds"] and lineage["rounds"][-1]["status"] != "done":  # begun again, and kept on record
+        lineage.setdefault("failed", []).append(_set_aside(lineage["rounds"].pop(), series))
+        _write(series / "lineage.json", lineage)  # the folder set aside and its record change together
+    done = list(lineage["rounds"])
+    _same_rounds(done, market, asset, slot, rounds_settings)
+    first = market.first(asset)
     no_gain = 0
     for r in reversed(done):
         if r["verdict"]["verdict"] == "better":
@@ -343,7 +353,8 @@ def run(
         if done and no_gain >= rounds_settings.stop_after_no_gain:
             stopped = f"stop_after_no_gain: {no_gain} rounds in a row were not better than their parent"
             break
-        times = walk_forward(market.first(asset), slot.env.step, slot.env.horizon, rounds_settings, k)[-1]
+        ahead = k if k > 1 or rounds_settings.max == 1 else 2  # a window too short is said before round 1 trains
+        times = walk_forward(first, slot.env.step, slot.env.horizon, rounds_settings, ahead)[k - 1]
         if times.window[1] + gap > last_known:
             stopped = (
                 f"the data ends at {stamp(last_known)}, before round {k}'s window and a horizon after it "
@@ -363,6 +374,14 @@ def run(
             break
         best = lineage["best"]
         parent = (None if best is None else str(series / best["path"])) or learns["first_parent"]
+        if best is not None:
+            from milli_rl.trainers import digest_of_folder
+
+            if digest_of_folder(Path(parent)) != best["digest"]:
+                raise RoundsError(
+                    f"the best so far, round {best['round']}'s candidate in {parent}, has changed since the gate "
+                    "judged it: its digest differs. Put it back, or start a new series"
+                )
         told(
             f"round {k}: trains to {stamp(times.validation[1])}, scored {stamp(times.window[0])} to "
             f"{stamp(times.window[1])}, from {'round ' + str(best['round']) if best else 'the base'}"
@@ -400,6 +419,42 @@ def run(
     _write(series / "lineage.json", lineage)
     told(f"stopped: {stopped}")
     return Series(series, lineage["rounds"], lineage["best"], stopped)
+
+
+def _set_aside(failed: dict[str, Any], series: Path) -> dict[str, Any]:
+    """A failed round about to run again: its job folder is kept beside it as `failed-N`, and
+    its record says so."""
+    job = series / "rounds" / f"{failed['round']:03d}" / "job"
+    if job.exists():
+        n = 1
+        while (kept := job.with_name(f"failed-{n}")).exists():
+            n += 1
+        job.rename(kept)
+        failed["kept"] = kept.relative_to(series).as_posix()
+        failed["error"] = failed["error"].replace(str(job), str(kept))
+    return failed
+
+
+def _same_rounds(done: list[dict[str, Any]], market: Market, asset: str, slot: Any, rounds: Rounds) -> None:
+    """A series continued on other data, or cut into other times, is refused: each round already
+    run must have the same times by the configuration, and its data the same digest."""
+    if not done:
+        return
+    cut = walk_forward(market.first(asset), slot.env.step, slot.env.horizon, rounds, len(done))
+    horizon = timedelta(seconds=seconds(slot.env.horizon))
+    for record, times in zip(done, cut, strict=True):
+        if record["times"] != times.as_data():
+            raise RoundsError(
+                f"round {record['round']} of the series ran on other times than the configuration cuts now (its "
+                f"window was {' to '.join(record['times']['window'])}): rounds.first, rounds.window, "
+                "rounds.validation, the slot's step or horizon, or where the data starts has changed. Start a new "
+                "series"
+            )
+        if record.get("market_digest") != market.until(times.window[1] + horizon).digest():
+            raise RoundsError(
+                f"the data round {record['round']} of the series ran on has changed (its digest differs): "
+                "start a new series"
+            )
 
 
 def _one_round(k, series, market, asset, slot, agent, learns, times, parent, compute, device, gain, optimize):
@@ -443,7 +498,11 @@ def _one_round(k, series, market, asset, slot, agent, learns, times, parent, com
     _write(job / "job.json", spec)
     started = time.monotonic()
     running = compute.submit(job)
-    status = _wait(compute, running, WAIT_SECONDS)
+    try:
+        status = _wait(compute, running, WAIT_SECONDS)
+    except BaseException:  # stopped (Ctrl+C): the job is stopped with it, not left running
+        compute.stop(running)
+        raise
     if status == "running":
         compute.stop(running)
         status = f"still running after {WAIT_SECONDS // 3600} hours, and was stopped"
@@ -453,6 +512,7 @@ def _one_round(k, series, market, asset, slot, agent, learns, times, parent, com
         "times": times.as_data(),
         "parent": "base" if parent is None else _relative(parent, series),
         "parent_digest": spec["parent_digest"],
+        "market_digest": digest,
         "smallest_gain": gain,
         "seconds": round(time.monotonic() - started, 3),
     }
@@ -511,6 +571,9 @@ def describe(series: Path, as_json: bool = False) -> str:
             f"  {v['blocks']} blocks, look {v['look']}; smallest gain {r['smallest_gain']:g}, the window could prove "
             f"{r['provable']:.6g}"
         )
+    for f in lineage.get("failed", []):
+        kept = f" (its job is in {f['kept']})" if f.get("kept") else ""
+        out.append(f"round {f['round']} failed once and was run again: {f['error']}{kept}")
     best = lineage["best"]
     out.append(f"best so far: round {best['round']}, {best['path']}" if best else "best so far: the base")
     out.append(f"stopped: {lineage['stopped']}" if lineage["stopped"] else "stopped: not yet")

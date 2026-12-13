@@ -113,7 +113,7 @@ def run(folder: Path) -> dict[str, Any]:
         earlier=earlier,
         weights=weights,
         seed=seed,
-        accounts=len(blocks),
+        accounts=1,  # one paper account through the window: its own sequence of trades, cut into blocks
         agent=spec.get("agent", "trader"),
         role=spec.get("role", "trader"),
         device=spec.get("device"),
