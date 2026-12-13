@@ -25,9 +25,9 @@ classifiers = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 # What agents' models need at run time; rules and an outside LLM need neither. The upper
-# bounds stop at the next major version, as the trainers' do. onnxruntime 1.18 is the first to
-# read the IR version 10 files the trainers write.
-run-onnx = ["onnxruntime>=1.18,<2", "numpy>=1.26,<3"]
+# bounds stop at the next major version, as the trainers' do. onnxruntime 1.19 is the first to
+# work with numpy 2 (1.18, the first to read the trainers' IR 10 files, fails to import with it).
+run-onnx = ["onnxruntime>=1.19,<2", "numpy>=1.26,<3"]
 run-llm = ["torch>=2.3,<3", "transformers>=4.45,<6", "peft>=0.12,<1", "safetensors>=0.4,<1"]
 # The trainers (milli_rl.trainers). Lower bounds are the versions RL-6 was tested with (on
 # Python 3.12), each of which has wheels for 3.11 to 3.13 on all three systems, but numpy's:

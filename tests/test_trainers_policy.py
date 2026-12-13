@@ -177,7 +177,7 @@ def test_a_policy_is_exported_as_onnx_as_the_agent_runtime_runs_it(ppo_round, tm
     exported = onnx.load(str(candidate / "policy.onnx"))
     # Once, at model level (ModelProto's metadata_props): the agent runtime refuses it missing or twice.
     assert [(m.key, m.value) for m in exported.metadata_props] == [("features_version", str(VERSION))]
-    # Opset 18 and IR 10 at most: what the oldest onnxruntime the agent runtime allows (1.18) reads.
+    # Opset 18 and IR 10 at most: what the oldest onnxruntime the agent runtime allows (1.19) reads.
     assert [(o.domain, o.version) for o in exported.opset_import] == [("", 18)] and exported.ir_version <= 10
     assert not [
         p for p in candidate.iterdir() if p.suffix not in (".json", ".onnx", ".safetensors")
