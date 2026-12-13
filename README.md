@@ -588,10 +588,11 @@ milli-agents rollback learn/milli-agents.yaml
 A slot with `algo: custom` learns in rounds by your own code, a Python file with two functions:
 
 ```python
-def train(context):     # learn from the round, write what to keep at context.artifact, return its path
+def train(context):  # learn from the round, write what to keep at context.artifact, return its path
     ...
 
-def load(artifact):     # what act(observation) answers with: one of the agent's answers, or a share
+
+def load(artifact):  # what act(observation) answers with: one of the agent's answers, or a share
     ...
 ```
 
