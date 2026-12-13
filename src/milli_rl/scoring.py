@@ -30,6 +30,7 @@ system and Python version.
 
 from __future__ import annotations
 
+import bisect
 import math
 import random
 from collections.abc import Callable, Mapping, Sequence
@@ -38,7 +39,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from milli_agents.config import STEP_REWARDS, Reward, seconds
-from milli_agents.journal import stamp
+from milli_agents.journal import stamp, utc
 from milli_agents.market import Market, MarketError, count_of, moment_of
 
 from .env import ReplayEnv
@@ -268,19 +269,72 @@ def accounts_of(stretch: Stretch, step: str, accounts: int) -> list[tuple[dateti
     """`stretch` cut into `accounts` parts one after another, of whole steps each, as even as
     they can be: the earlier parts get one step more where the steps do not share out."""
     accounts = count_of(accounts, "the number of paper accounts", 1)
+    return _parts(stretch.start, stretch.end, step, accounts, "paper accounts")
+
+
+def _parts(start: datetime, end: datetime, step: str, count: int, what: str) -> list[tuple[datetime, datetime]]:
     one = timedelta(seconds=seconds(step))
-    steps = (stretch.end - stretch.start) // one
-    if steps < accounts:
+    steps = (end - start) // one
+    if steps < count:
         raise MarketError(
-            f"from {stamp(stretch.start)} to {stamp(stretch.end)} there are {steps} whole steps of {step}: "
-            f"too few for {accounts} paper accounts of a step or more"
+            f"from {stamp(start)} to {stamp(end)} there are {steps} whole steps of {step}: "
+            f"too few for {count} {what} of a step or more"
         )
-    parts, at = [], stretch.start
-    for n in range(accounts):
-        length = steps // accounts + (1 if n < steps % accounts else 0)
+    parts, at = [], start
+    for n in range(count):
+        length = steps // count + (1 if n < steps % count else 0)
         parts.append((at, at + length * one))
         at = at + length * one
     return parts
+
+
+def block_steps(step: str, horizon: str) -> int:
+    """The steps of one block of the gate: a horizon, rounded up to whole steps, at least one."""
+    return max(1, (seconds(horizon) + seconds(step) - 1) // seconds(step))
+
+
+def blocks_of(start: Any, end: Any, step: str, horizon: str) -> list[tuple[datetime, datetime]]:
+    """A scoring window cut into the blocks of time that the gate compares by (rule 5 of the
+    improvement-loop plan): as many as fit whole, each at least a horizon long, so that no
+    decision's outcome reaches into the next block, and the steps shared out as `accounts_of`
+    shares them. A sequential replay with one paper account a block has the same parts."""
+    start, end = moment_of(start, "a scoring window's start"), moment_of(end, "a scoring window's end")
+    count = ((end - start) // timedelta(seconds=seconds(step))) // block_steps(step, horizon)
+    if count < 1:
+        raise MarketError(
+            f"from {stamp(start)} to {stamp(end)} there is no whole block of {horizon} in steps of {step}"
+        )
+    return _parts(start, end, step, count, "blocks")
+
+
+def block_scores(scores: Sequence[Scores], blocks: Sequence[tuple[datetime, datetime]]) -> list[float | None]:
+    """Each block's score, every asset's scores of it together (one `Scores` an asset): for
+    sequential replays, the step rewards of the block's paper accounts added up; for single
+    states, the mean reward of the decisions made in the block. None for a block that no
+    decision fell in. A paper account that is not one of the blocks is refused."""
+    if not scores:
+        raise MarketError("there are no scores to cut into blocks")
+    replayed = {bool(s.accounts) for s in scores}
+    if len(replayed) != 1:
+        raise MarketError("a block is scored one way: sequential replays and single states cannot be mixed")
+    starts = [stamp(a) for a, _ in blocks]
+    ends = [b for _, b in blocks]
+    sums: list[list[float]] = [[] for _ in blocks]
+    for its in scores:
+        if its.accounts:
+            for row in its.accounts:
+                if row["start"] not in starts or stamp(ends[starts.index(row["start"])]) != row["end"]:
+                    raise MarketError(f"a paper account from {row['start']} to {row['end']} is not one of the blocks")
+                sums[starts.index(row["start"])].append(row["reward"])
+        else:
+            for decision in its.decisions:
+                at = utc(decision.at)
+                n = bisect.bisect_right([a for a, _ in blocks], at) - 1
+                if 0 <= n and at < ends[n]:
+                    sums[n].append(decision.reward)
+    if replayed == {True}:
+        return [add(values) if values else None for values in sums]
+    return [mean(values) if values else None for values in sums]
 
 
 def sequential(decide: Decide, stretch: Stretch, slot: Any, accounts: int = 20) -> Scores:

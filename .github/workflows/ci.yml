@@ -16,7 +16,7 @@ jobs:
   test:
     name: ${{ matrix.os }} / python ${{ matrix.python }} / ${{ matrix.set }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.set == 'rl' && 25 || 15 }}
+    timeout-minutes: ${{ (matrix.set == 'rl' || matrix.set == 'milestone') && 25 || 15 }}
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +35,10 @@ jobs:
           # The trainers' tests need the extras rl-llm and rl-policy, and skip without them.
           # One Linux job installs them, with torch's CPU wheel: tiny models, a few minutes.
           - { os: ubuntu-latest, python: "3.12", set: rl }
+          # Milestone 1 on macOS and Windows (the rl job runs it on Linux): the learning sample's
+          # three rounds, each round's job a process of its own, with rl-llm on torch's CPU wheel.
+          - { os: macos-latest, python: "3.12", set: milestone }
+          - { os: windows-latest, python: "3.12", set: milestone }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +57,11 @@ jobs:
           elif [ "$SET" = "rl" ]; then
             python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
             python -m pip install ".[dev,rl-llm,rl-policy]"
+          elif [ "$SET" = "milestone" ]; then
+            if [ "$RUNNER_OS" != "macOS" ]; then  # macOS's wheel on PyPI is already CPU-only (and MPS)
+              python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+            fi
+            python -m pip install ".[dev,rl-llm]"
           else
             python -m pip install ".[dev]"
           fi
@@ -65,12 +74,14 @@ jobs:
         shell: bash
         env:
           SET: ${{ matrix.set }}
-          # In the two jobs with extras, a test that needs an extra the job installs fails if it
+          # In the jobs with extras, a test that needs an extra the job installs fails if it
           # will not import, instead of skipping (tests/extras.py).
-          MILLI_EXTRAS: ${{ matrix.set == 'rl' && 'required' || matrix.set == 'runtime' && 'run-onnx,run-llm' || '' }}
+          MILLI_EXTRAS: ${{ matrix.set == 'rl' && 'required' || matrix.set == 'runtime' && 'run-onnx,run-llm' || matrix.set == 'milestone' && 'rl-llm' || '' }}
         run: |
           if [ "$SET" = "portability" ]; then
             python -m pytest -m portability
+          elif [ "$SET" = "milestone" ]; then
+            python -m pytest tests/test_milestone1.py tests/test_job.py tests/test_rounds.py tests/test_rounds_cli.py
           else
             python -m pytest
           fi

@@ -69,9 +69,13 @@ def test_show_prints_every_default_and_its_output_is_a_configuration(sample, cap
     assert data["optimize"]["rounds"] == {
         "max": 12,
         "history": "walk_forward",
+        "first": "14d",
+        "window": "7d",
+        "validation": 0.2,
         "then_every": "7d",
         "stop_after_no_gain": 2,
     }
+    assert data["optimize"]["gate"] == {"looks": 10, "resamples": 10000, "disagreement": 0.08}
     assert data["optimize"]["slots"]["sentiment"]["algo"] == "all_answers"
     assert data["optimize"]["slots"]["sentiment"]["params"]["states_per_step"] == 64
     again = sample.parent / "shown.yaml"

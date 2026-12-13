@@ -1,4 +1,5 @@
-"""The command line: `milli-agents check | show | init | data | replay | journal | backtest | paper`."""
+"""The command line: `milli-agents check | show | init | data | replay | journal | backtest | paper | rounds |
+series`."""
 
 from __future__ import annotations
 
@@ -24,7 +25,9 @@ SAMPLE = ("milli-agents.yaml", "my_rl/policy.py")
 SAMPLES = {
     "default": tuple((name, name) for name in SAMPLE),
     "two-agents": (("two_agents/milli-agents.yaml", "milli-agents.yaml"),),
+    "learning": (("learning/milli-agents.yaml", "milli-agents.yaml"),),
 }
+TINY_BASE = "tiny-base"  # the learning sample's model, made by init beside its configuration
 
 
 class SampleNotWritten(Exception):
@@ -126,6 +129,8 @@ def _can_show(stream, text: str) -> bool:
 
 
 def _init(args: argparse.Namespace) -> int:
+    if args.sample == "learning":
+        return _init_learning(args)
     try:
         written = write_sample(args.folder, args.sample)
     except SampleNotWritten as why:
@@ -135,6 +140,41 @@ def _init(args: argparse.Namespace) -> int:
         print(f"wrote {path}")
     then = "backtest" if args.sample == "two-agents" else "check"
     print(f"next: milli-agents {then} {written[0]}")
+    return 0
+
+
+def _init_learning(args: argparse.Namespace) -> int:
+    """The learning sample: its configuration, and the tiny model its trader starts from, made
+    from the sample's own prompts. Both, or neither."""
+    from milli_rl.tiny import base, prompts_of
+    from milli_rl.trainers import TrainingError, need
+
+    try:
+        need("rl-llm", "torch", "transformers", "tokenizers", what="the learning sample's tiny model")
+    except TrainingError as why:
+        print(f"{why}. Nothing was written.", file=sys.stderr)
+        return 2
+    model = args.folder / TINY_BASE
+    if model.exists() or model.is_symlink():
+        print(f"already exists: {model}. Nothing was written.", file=sys.stderr)
+        return 2
+    try:
+        written = write_sample(args.folder, "learning")
+    except SampleNotWritten as why:
+        print(why, file=sys.stderr)
+        return 2
+    try:
+        config = load_config(written[0])
+        base(model, prompts_of(config, args.folder, "trader"), seed=0)
+    except BaseException:
+        import shutil
+
+        shutil.rmtree(model, ignore_errors=True)
+        _take_back(written)
+        raise
+    print(f"wrote {written[0]}")
+    print(f"made {model}, a tiny model for the trader to start from")
+    print(f"next: milli-agents rounds {written[0]}")
     return 0
 
 
@@ -311,6 +351,30 @@ def _paper(args: argparse.Namespace) -> int:
     return 1 if ran.failed else 0
 
 
+def _rounds(args: argparse.Namespace) -> int:
+    from .rounds import run
+
+    config, folder = load_config(args.config), args.config.parent
+    slots = list(config.optimize.slots) if config.optimize else []
+    name = args.slot or (slots[0] if len(slots) == 1 else None)
+    if name is None:
+        listed = ", ".join(slots) if slots else "the configuration has none under optimize.slots"
+        print(f"milli-agents rounds: name the slot to train with --slot ({listed})", file=sys.stderr)
+        return 2
+    series = args.series if args.series is not None else folder / "series" / name
+    done = run(config, folder, series, name, told=lambda line: print(line, flush=True), device=args.device)
+    print(f"series: {series}")
+    print(f"best so far: round {done.best['round']}, {done.best['path']}" if done.best else "best so far: the base")
+    return 1 if done.failed else 0
+
+
+def _series(args: argparse.Namespace) -> int:
+    from .rounds import describe
+
+    sys.stdout.write(describe(args.folder, as_json=args.json))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # A path, or a value quoted in a refusal, can hold a character that a console with a
     # narrow encoding cannot show. It then shows an escape and the program goes on.
@@ -337,7 +401,8 @@ def main(argv: list[str] | None = None) -> int:
         "--sample",
         choices=sorted(SAMPLES),
         default="default",
-        help="two-agents: a team of two that runs at once on made-up data, with nothing to download",
+        help="two-agents: a team of two that runs at once on made-up data, with nothing to download; "
+        "learning: a team whose trader learns in rounds, from a tiny model made here (needs the rl-llm extra)",
     )
     init.set_defaults(run=_init)
     data = commands.add_parser("data", help="say what the data sources of a configuration give, and under which terms")
@@ -374,6 +439,18 @@ def main(argv: list[str] | None = None) -> int:
     papered.add_argument("--journal", type=Path, metavar="FILE", help="a new journal to write; left out: none is kept")
     papered.add_argument("--history", type=_duration, metavar="TIME", help=HISTORY)
     papered.set_defaults(run=_paper)
+    rounds = commands.add_parser("rounds", help="train a slot in rounds on history, each candidate past the gate")
+    rounds.add_argument("config", type=Path)
+    rounds.add_argument("--slot", help="the slot to train; left out: the only one")
+    rounds.add_argument(
+        "--series", type=Path, metavar="FOLDER", help="where the series is kept; left out: series/<slot> beside it"
+    )
+    rounds.add_argument("--device", help="cpu, cuda or mps; left out: the best there is")
+    rounds.set_defaults(run=_rounds)
+    series = commands.add_parser("series", help="say what each round of a series did, and the best so far")
+    series.add_argument("folder", type=Path)
+    series.add_argument("--json", action="store_true", help="the lineage as JSON")
+    series.set_defaults(run=_series)
 
     args = parser.parse_args(argv)
     try:

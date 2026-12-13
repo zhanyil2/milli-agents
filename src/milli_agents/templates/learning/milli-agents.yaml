@@ -1,0 +1,47 @@
+# A sample team whose trader learns, on made-up data, with nothing to download. It needs the
+# rl-llm extra (python -m pip install "milli-agents[rl-llm]"):
+#   milli-agents init --sample learning   # writes this file and makes tiny-base/, a tiny model
+#   milli-agents rounds milli-agents.yaml # three rounds of learning, each past the gate
+#   milli-agents series series/trader     # what each round did, and the best so far
+# The trader is a tiny language model made on this machine from the sample's own prompts. It
+# learns by the all-answers update, in rounds that walk forward through the data: each round
+# trains on what came since the last round's scoring window began and is scored on the next
+# window, and its candidate replaces its parent only when the gate says it is better.
+
+purpose: "Testing rounds of reinforcement learning on made-up data"
+mode: backtest
+
+agents:
+  sentiment:                         # reads the latest note about each asset; a rule, it does not learn
+    model: "rule:headline"
+    answers: [negative, neutral, positive]
+    env: {step: 3h, horizon: 3h}
+  trader:                            # long, nothing or short: learns which
+    model: tiny-base                 # a folder beside this file, made by init
+    role: trader
+    # A slot that learns reads the notes itself: it cannot listen to another agent yet.
+
+data:
+  market:
+    adapter: synthetic               # made-up hourly prices for 60 days from 5 January 2026
+    seed: 11
+    bars: 1440
+    assets: {BTC-USD: 95000}
+    swing_bps: 20
+    notes: {every: 3h, lasts: 3h, move_bps: 300, right: 0.8}   # right 8 times in 10
+
+optimize:
+  target: local                      # each round's job runs here, as a process of its own
+  rounds:
+    max: 3
+    first: 14d                       # the first round trains on 14 days
+    window: 7d                       # and each round is scored on the 7 days after what it learned from
+    stop_after_no_gain: 3            # so that the sample always runs its three rounds
+  slots:
+    trader:
+      algo: all_answers
+      answers: [long, flat, short]
+      reward: [{fn: pnl_net}]
+      env: {step: 3h, horizon: 3h, fees_bps: 5, slippage_bps: 2, bars_shown: 1, items_shown: 1}
+      smallest_gain: 0.005           # half a percent of the account a block of 3 hours
+      params: {lora_r: 8, lora_alpha: 16, learning_rate: 0.003, steps: 100, states_per_step: 32}

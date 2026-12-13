@@ -9,11 +9,11 @@
   <img alt="Python 3.11 to 3.13: CI runs 3.11 and 3.13 on Linux, 3.12 on macOS and Windows" src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab">
   <img alt="Runs on macOS, Windows and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-555555">
   <img alt="Depends on pydantic and PyYAML only" src="https://img.shields.io/badge/depends%20on-pydantic%20%C2%B7%20PyYAML-555555">
-  <img alt="Built: steps RL-1 to RL-6 of the plan" src="https://img.shields.io/badge/built-RL--1%20to%20RL--6-2ea44f">
+  <img alt="Built: steps RL-1 to RL-6 of the plan, and RL-7a" src="https://img.shields.io/badge/built-RL--1%20to%20RL--7a-2ea44f">
 </p>
 
 > [!NOTE]
-> **Status: steps RL-1 to RL-6 of the plan are built.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, the agent runtime that runs a team in a backtest or on paper, the trainers of a round, and a command line. A round is trained from Python; nothing runs rounds one after another or gates a release yet, and nothing trades for real. The repository is public; the package is not published and no licence has been chosen.
+> **Status: steps RL-1 to RL-6 of the plan are built, and the first half of RL-7.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, the agent runtime that runs a team in a backtest or on paper, the trainers of a round, rounds on history that walk forward with a gate on each candidate (on this machine), and a command line. Nothing yet runs a candidate on paper before its release, rounds of your own code, or rounds elsewhere than on this machine (the second half of RL-7 and later steps), and nothing trades for real. The repository is public; the package is not published and no licence has been chosen.
 
 ## How it fits together
 
@@ -59,7 +59,7 @@ flowchart TB
     linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
-One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned (the gate in RL-7). Once rounds are built, each will start from the best model so far and practise most where the last one lost.
+One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned: the gate compares a candidate with its parent today, and its paper period and release come in RL-7b. Each round starts from the best model so far and practises most where the last one lost.
 
 | Step | What it adds | |
 |---|---|---|
@@ -70,9 +70,10 @@ One round, top to bottom. **Solid** boxes are built and **dashed** ones are plan
 | RL-4 | The reward library and the pattern report | ✅ built |
 | RL-5 | The agent runtime: roles, model slots, backtest and paper | ✅ built |
 | RL-6 | The trainers: the all-answers update, GRPO, PPO and SAC | ✅ built |
-| RL-7 | The round controller and its gate | can start |
+| RL-7a | Rounds on history and the gate: walk forward, stop rules, what a window can prove, looks, lineage; the `local` target | ✅ built |
+| RL-7b | The paper period, release and roll back; rounds of your own code | next |
 
-**Contents:** [Install](#install) · [Commands](#commands) · [The configuration](#the-configuration) · [Data](#data) · [The replayed market](#the-replayed-market) · [Running agents](#running-agents) · [Rewards](#rewards) · [The pattern report](#the-pattern-report) · [Training a round](#training-a-round) · [The journal](#the-journal) · [Development](#development)
+**Contents:** [Install](#install) · [Commands](#commands) · [The configuration](#the-configuration) · [Data](#data) · [The replayed market](#the-replayed-market) · [Running agents](#running-agents) · [Rewards](#rewards) · [The pattern report](#the-pattern-report) · [Training a round](#training-a-round) · [Rounds and the gate](#rounds-and-the-gate) · [The journal](#the-journal) · [Development](#development)
 
 ## Install
 
@@ -111,6 +112,9 @@ milli-agents show my-system/milli-agents.yaml    # prints every setting with its
 milli-agents data                                # says what the sample's data sources give, and under which terms
 milli-agents replay                              # replays the sample day into a journal and prints its digest
 milli-agents journal my-journal.sqlite           # says what a journal file holds, and its digest
+milli-agents init learn --sample learning        # a team whose trader learns, from a tiny model made here (rl-llm extra)
+milli-agents rounds learn/milli-agents.yaml      # trains the slot in rounds on history, each candidate past the gate
+milli-agents series learn/series/trader          # says what each round did, and the best so far
 ```
 
 `check` exits with 0 when the configuration is valid and with 2 when it is not. A refused configuration names the setting each problem is about, and lists every wrong setting together:
@@ -460,7 +464,7 @@ The regime is read from what was known at the decision and nothing later: the tr
 
 ## Training a round
 
-A round trains one slot. It starts from a parent: the base model, or an earlier round's candidate. It trains on this round's episodes with `replay_share` of each batch drawn from earlier rounds' (0.3), keeps the checkpoint that does best on a validation slice (the parent's own weights included), writes the candidate as safetensors, loads it back from disk, and scores the parent and the candidate on a later stretch that neither saw. Python, for now: running rounds one after another, and the gate that decides whether a candidate is better, come in RL-7.
+A round trains one slot. It starts from a parent: the base model, or an earlier round's candidate. It trains on this round's episodes with `replay_share` of each batch drawn from earlier rounds' (0.3), keeps the checkpoint that does best on a validation slice (the parent's own weights included), writes the candidate as safetensors, loads it back from disk, and scores the parent and the candidate on a later stretch that neither saw. From Python, as below; `milli-agents rounds` runs rounds one after another, each past the gate ([Rounds and the gate](#rounds-and-the-gate)).
 
 ```python
 from milli_rl.episodes import build
@@ -506,13 +510,60 @@ Every round writes `round.json`: the slot, its parent (`base`, or the parent's f
 - **single states**: each scoring episode on its own, the answer's reward as the slot's rewards give it;
 - **sequential replay**: the scoring stretch cut into 20 paper accounts that start from cash, each run step by step through the environment, the model asked with the position its own decisions left, so that costs and turnover count. Answers that keep, or that mean nothing, hold what is held.
 
-The record lists the candidate's gain on each, per episode or account, with a 95% interval by resampling. It is a diagnosis: the gate that decides is RL-7's. A candidate is written as safetensors (an adapter for a language model; for a policy, `policy.safetensors`, with SAC's learned entropy coefficient, and `policy.json`), and a policy also as `policy.onnx`; never as a pickle. `policy.onnx` is what the agent runtime runs: its input is a state's `milli_rl.features.vector`, float32 `[1, size]`, its output the share, `[1, 1]`, its opset 18, and its metadata names the features' version (`features_version`). It is checked with onnxruntime against the policy on made-up states, small and large; a file that answers otherwise is removed and the round stops.
+The record lists the candidate's gain on each, per episode or account, with a 95% interval by resampling. It is a diagnosis: the gate that decides is in [Rounds and the gate](#rounds-and-the-gate). A candidate is written as safetensors (an adapter for a language model; for a policy, `policy.safetensors`, with SAC's learned entropy coefficient, and `policy.json`), and a policy also as `policy.onnx`; never as a pickle. `policy.onnx` is what the agent runtime runs: its input is a state's `milli_rl.features.vector`, float32 `[1, size]`, its output the share, `[1, 1]`, its opset 18, and its metadata names the features' version (`features_version`). It is checked with onnxruntime against the policy on made-up states, small and large; a file that answers otherwise is removed and the round stops.
 
 A round refuses parts that do not follow one another in time: validation must start a horizon after the last training episode (and the last replayed one), and scoring a horizon after the last validation episode, as `slices` cuts them, since an episode's reward reads the prices of a horizon after it. Pattern-report `weights` are for a language-model slot; a policy slot refuses them. A round also refuses a `role` the agent runtime would not run the slot in: a policy for an analyst, or grpo for the trader. A step whose loss is no longer a finite number stops the round, with the step.
 
 A language-model slot is asked as the agent runtime asks it, with the same messages (`milli_rl.prompts.messages`) rendered into the same text (`milli_rl.prompts.render`). The messages hold its agent's name (`agent`, `trader` unless given), the moment, and each bar and news item known then. They hold the account's position, to two places, only when the agent's `role` is `trader`, as only the trader is shown it at run time; an analyst's slot learns without it. A slot with answers is read by the first token of each (`milli_rl.prompts.first_tokens`), as the runtime reads it; a slot without answers is asked for its decision. A policy sees `milli_rl.features.vector`, as the runtime shows it, and `policy.json` records the definition it learned on (`features_version`): a parent saved under another is refused. A slot can be given a prompt of its own (`prompt_of`).
 
 The tests train a tiny model, a two-layer Llama made inside the test with a tokenizer of the prompts' own words, on a made-up market whose notes say which way the price will go. In each of five seeds the all-answers update learns to follow the notes (95% or more of the decisions, and its paper accounts beat the parent's), does not learn on notes that are noise, and round 2, from round 1's candidate as written, follows notes that have turned wrong. PPO learns to stay long in a rising market. GRPO turns a tiny base that writes nothing meaningful into one that answers a word, and starts round 2 from round 1; SAC's round 2 starts from round 1. On two CPU threads, the trainers' tests take about three minutes.
+
+## Rounds and the gate
+
+`milli-agents rounds` trains one slot in rounds on its configuration's data, each round's candidate judged against its parent before it can replace it. The learning sample runs three rounds in about half a minute on the CPU it was tested on (it needs the rl-llm extra):
+
+```bash
+milli-agents init learn --sample learning   # its configuration, and tiny-base/: a tiny model made from its own prompts
+milli-agents rounds learn/milli-agents.yaml
+milli-agents series learn/series/trader
+```
+
+```text
+round 1: scored 2026-01-19T03:00:00Z to 2026-01-26T03:00:00Z, from base
+  no_clear_difference: the gain 0.00780411 a block could be -0.000764571 at 99.5%: not shown above 0
+  56 blocks, look 1; smallest gain 0.005, the window could prove 0.00269076
+round 2: scored 2026-01-26T03:00:00Z to 2026-02-02T03:00:00Z, from base
+  no_clear_difference: the gain 0 a block could be 0 at 99.5%: not shown above 0
+  56 blocks, look 1; smallest gain 0.005, the window could prove 0.00279541
+round 3: scored 2026-02-02T03:00:00Z to 2026-02-09T03:00:00Z, from base
+  better: gains 0.0134257 a block, at least 0.0036248 at 99.5%
+  56 blocks, look 1; smallest gain 0.005, the window could prove 0.00276899
+best so far: round 3, rounds/003/job/out/candidate
+stopped: rounds.max: 3 rounds have run
+```
+
+Round 2 kept its parent's weights (no checkpoint did better on its validation slice), so its candidate decided as the base did in every block, and the gate said so.
+
+**Walk forward.** The first round trains on `rounds.first` of the data (14 days unless given) and is scored on the next `rounds.window` (7 days); each later round trains on what came since the last round's window began, replays everything older as `replay_share` of each batch, and is scored on the next window. The last `rounds.validation` (0.2) of a round's new time chooses the checkpoint. A gap of one horizon, rounded up to whole steps, comes before the validation part and before the window, so no reward a part learns from reads a later part's prices. Each round starts from the best so far: the base, until a candidate is `better`.
+
+**The gate.** Parent and candidate are scored on the same blocks of the window: each block a horizon long, rounded up to whole steps. A slot that trades is scored by sequential replay with one paper account a block, so its own turnover, fees and drawdown count, and a block's score is its account's rewards added up. A slot that does not trade is scored by the mean reward of its decisions in each block. A paired bootstrap of the blocks' differences (10,000 resamples, `gate.resamples`) gives the verdict:
+
+| Verdict | When |
+|---|---|
+| `better` | the interval's lower bound is above 0 and the mean gain a block reaches the slot's `smallest_gain` |
+| `worse` | its upper bound is below 0 |
+| `not_comparable` | the two were not scored on the same blocks, fewer than two blocks have scores, or the window's looks are used |
+| `no_clear_difference` | anything else |
+
+A window allows ten comparisons (`gate.looks`), each at 0.05/10, so that trying again until something looks better does not pass the gate: the looks are counted per slot, base model and window, and an eleventh is refused. `smallest_gain` is set on the slot, in the units of its score: 0.001 a block (a tenth of a percent of the account) for a slot that trades unless given, 0.02 for one that does not. A candidate identical to its parent differs by 0 in every block and is never `better`; one that only trades more often pays fees in every block and is not `better` either.
+
+**Before a round trains**, it works out from the market alone the smallest gain its window could show at 80% power, if the two versions disagreed on `gate.disagreement` (8%) of their decisions. When that is more than `smallest_gain`, the series stops with "collect more data first": make `rounds.window` longer, or `smallest_gain` larger. The series also stops at `rounds.max` rounds, after `stop_after_no_gain` rounds in a row without `better` (2), when the data ends before the next window and a horizon after it, and when a round's job fails, with the job's own error.
+
+**The series folder** (`series/<slot>` beside the configuration unless `--series` names one) keeps `series.json` (what is trained, from which base, on which asset), `lineage.json` (each round's times, parent, candidate with its digest, verdict, and what its window could prove; the best so far; why the series stopped), `looks.json`, and each round's job under `rounds/`. Running `rounds` again continues after the last round, so raising `rounds.max` adds rounds to a series. A folder that holds another series (another slot, algorithm, base or asset) is refused.
+
+**Each round is a job**, the contract every compute target runs: a folder with `job.json` (the slot's settings, the parts of time, the base, the parent by path and digest, the seed and the blocks) and `market.jsonl` (the market up to the window's end and a horizon after, nothing later, checked against its digest), run as `python -m milli_rl.job <folder>`. It writes `out/round.json` and `out/candidate` as a round from Python does, `out/blocks.json` with the parent's and the candidate's score in each block, and, for a language-model slot, `out/patterns.json`: the parent's pattern report on the training episodes, whose losing slices the round sampled twice as often. A job that fails writes `out/failed.json`. The `local` target runs it as a process of its own beside your own; a target can be asked to `submit`, give a job's `status` and `logs`, `stop` it and `fetch` what it wrote. The other targets (`milli`, `docker`, `aws`, `azure`, `gcp`) come in later steps, and naming one refuses the rounds with the step that builds it.
+
+For now rounds train one asset a slot (name it in the agent's `assets` when the data has more), a slot that learns cannot listen to another agent (RL-16), and rounds of your own code (`algo: custom`) come in RL-7b.
 
 ## The journal
 
@@ -601,6 +652,6 @@ ruff check . && ruff format --check .
 
 The README's figures are drawn from the code and the tests' own markets by `python docs/figures/make_figures.py`, and a test fails when a file differs from what it draws.
 
-CI runs the full suite on Linux for every pull request, and the tests marked `portability` on macOS and Windows. Today every test has the mark. Tests that need an extra skip without it, so two more Linux jobs install extras, with torch's CPU wheel: one `run-onnx` and `run-llm` for the agent runtime's models, the other `rl-llm` and `rl-policy` for the trainers. There, a test that needs an extra the job installs fails if it will not import, instead of skipping (`MILLI_EXTRAS`). CI installs the package as a wheel, not in place, so a file missing from the package fails there.
+CI runs the full suite on Linux for every pull request, and the tests marked `portability` on macOS and Windows. Today every test has the mark. Tests that need an extra skip without it, so more jobs install extras, with torch's CPU wheel: on Linux, one `run-onnx` and `run-llm` for the agent runtime's models, another `rl-llm` and `rl-policy` for the trainers; on macOS and Windows, `rl-llm` for Milestone 1, the learning sample's three rounds (`tests/test_milestone1.py`). There, a test that needs an extra the job installs fails if it will not import, instead of skipping (`MILLI_EXTRAS`). CI installs the package as a wheel, not in place, so a file missing from the package fails there.
 
 Rules that keep the code portable: paths through `pathlib`, text read and written as UTF-8, no shell commands, no POSIX-only calls, and heavy libraries only as extras.
