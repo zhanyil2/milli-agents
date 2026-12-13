@@ -342,6 +342,9 @@ class _LlmParams(_Settings):
 
 class AllAnswersParams(_LlmParams):
     states_per_step: Whole = Field(64, ge=1)
+    # advantage: each answer's log-probability moves by its advantage; expected: the expected
+    # reward over the answers rises (spike RL-S1's form). See milli_rl.trainers.all_answers.
+    update: Literal["advantage", "expected"] = "advantage"
 
 
 class GrpoParams(_LlmParams):
