@@ -16,7 +16,7 @@ jobs:
   test:
     name: ${{ matrix.os }} / python ${{ matrix.python }} / ${{ matrix.set }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.set == 'rl' && 25 || 15 }}
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +29,9 @@ jobs:
           - { os: ubuntu-latest, python: "3.13", set: full }
           - { os: macos-latest, python: "3.12", set: portability }
           - { os: windows-latest, python: "3.12", set: portability }
+          # The trainers' tests need the extras rl-llm and rl-policy, and skip without them.
+          # One Linux job installs them, with torch's CPU wheel: tiny models, a few minutes.
+          - { os: ubuntu-latest, python: "3.12", set: rl }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,7 +41,16 @@ jobs:
           python-version: ${{ matrix.python }}
       # Installed as a wheel, not in place, so a file missing from the package fails here.
       - name: Install
-        run: python -m pip install ".[dev]"
+        shell: bash
+        env:
+          SET: ${{ matrix.set }}
+        run: |
+          if [ "$SET" = "rl" ]; then
+            python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+            python -m pip install ".[dev,rl-llm,rl-policy]"
+          else
+            python -m pip install ".[dev]"
+          fi
       - name: Lint
         if: runner.os == 'Linux'
         run: |
@@ -48,6 +60,8 @@ jobs:
         shell: bash
         env:
           SET: ${{ matrix.set }}
+          # In the job with the extras, a trainer test whose extra will not import fails, not skips.
+          MILLI_EXTRAS: ${{ matrix.set == 'rl' && 'required' || '' }}
         run: |
           if [ "$SET" = "portability" ]; then
             python -m pytest -m portability

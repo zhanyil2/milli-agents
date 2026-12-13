@@ -24,6 +24,30 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+# The trainers (milli_rl.trainers). Lower bounds are the versions RL-6 was tested with (on
+# Python 3.12), each of which has wheels for 3.11 to 3.13 on all three systems, but numpy's:
+# its 2.5 has none for 3.11, so its bound is the oldest numpy 2 (untested). The upper bounds
+# stop at the next major version. Torch's CPU wheel is enough for the tests:
+# pip install torch --index-url https://download.pytorch.org/whl/cpu
+rl-llm = [
+    "torch>=2.15,<3",
+    "transformers>=5.27.1,<6",
+    "peft>=0.22,<1",
+    "accelerate>=1.16,<2",
+    "datasets>=5.2,<6",
+    "trl>=1.20,<2",
+    "safetensors>=0.8,<1",
+]
+rl-policy = [
+    "torch>=2.15,<3",
+    "stable-baselines3>=2.9.2,<3",
+    "gymnasium>=1.4,<2",
+    "numpy>=2.0,<3",
+    "safetensors>=0.8,<1",
+    "onnx>=1.23.2,<2",  # policy.onnx, which the agent runtime runs; onnxscript is torch.onnx's exporter
+    "onnxscript>=0.7.2,<1",
+    "onnxruntime>=1.32,<2",  # to check policy.onnx answers as the policy does
+]
 
 [project.scripts]
 milli-agents = "milli_agents.cli:main"
