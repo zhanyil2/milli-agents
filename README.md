@@ -9,11 +9,11 @@
   <img alt="Python 3.11 to 3.13: CI runs 3.11 and 3.13 on Linux, 3.12 on macOS and Windows" src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab">
   <img alt="Runs on macOS, Windows and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-555555">
   <img alt="Depends on pydantic and PyYAML only" src="https://img.shields.io/badge/depends%20on-pydantic%20%C2%B7%20PyYAML-555555">
-  <img alt="Built: steps RL-1 to RL-6 of the plan, and RL-7a" src="https://img.shields.io/badge/built-RL--1%20to%20RL--7a-2ea44f">
+  <img alt="Built: steps RL-1 to RL-7 of the plan" src="https://img.shields.io/badge/built-RL--1%20to%20RL--7-2ea44f">
 </p>
 
 > [!NOTE]
-> **Status: steps RL-1 to RL-6 of the plan are built, and the first half of RL-7.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, the agent runtime that runs a team in a backtest or on paper, the trainers of a round, rounds on history that walk forward with a gate on each candidate (on this machine), and a command line. Nothing yet runs a candidate on paper before its release, rounds of your own code, or rounds elsewhere than on this machine (the second half of RL-7 and later steps), and nothing trades for real. The repository is public; the package is not published and no licence has been chosen.
+> **Status: steps RL-1 to RL-7 of the plan are built: phase 1.** What exists is the package, the configuration schema with its defaults, the decision journal with its outcome joiners, data sources, the replayed market with a paper broker, a step-by-step environment and one-decision episodes, the reward library and the pattern report, the agent runtime that runs a team in a backtest or on paper, the trainers of a round, rounds on history that walk forward with a gate on each candidate, rounds of your own code, a paper period before a candidate is released, release and roll back, and a command line. Rounds run on this machine only (Milli, Docker and the clouds come in later steps), and nothing trades for real. The repository is public; the package is not published and no licence has been chosen.
 
 ## How it fits together
 
@@ -41,7 +41,7 @@ flowchart TB
         T("🧠 Trainer<br/>all-answers · GRPO<br/>PPO · SAC") --> G("🚦 Gate<br/>compare · paper · release")
     end
     KNOW ==> ACT ==> JUDGE ==> LEARN
-    %% One colour per stage. Solid = built; a class ending in p (dashed) = planned.
+    %% One colour per stage. A class ending in p (dashed) is for a planned step.
     classDef s1 fill:#0969da,stroke:#0969da,color:#ffffff,rx:10,ry:10
     classDef s2 fill:#5a5fd6,stroke:#5a5fd6,color:#ffffff,rx:10,ry:10
     classDef s3 fill:#7d4fd9,stroke:#7d4fd9,color:#ffffff,rx:10,ry:10
@@ -51,7 +51,7 @@ flowchart TB
     class A,J s2
     class R,P s3
     class T s4
-    class G s4p
+    class G s4
     style KNOW fill:#0969da10,stroke:#0969da80,rx:16,ry:16
     style ACT fill:#5a5fd610,stroke:#5a5fd680,rx:16,ry:16
     style JUDGE fill:#7d4fd910,stroke:#7d4fd980,rx:16,ry:16
@@ -59,7 +59,7 @@ flowchart TB
     linkStyle default stroke:#8b949e,stroke-width:2px
 ```
 
-One round, top to bottom. **Solid** boxes are built and **dashed** ones are planned: the gate compares a candidate with its parent today, and its paper period and release come in RL-7b. Each round starts from the best model so far; a language-model slot practises most where its parent lost in the round's training episodes.
+One round, top to bottom: each starts from the best model so far, and a candidate the gate calls better is released to the agents after a paper period, by its owner. A language-model slot practises most where its parent lost in the round's training episodes.
 
 | Step | What it adds | |
 |---|---|---|
@@ -71,7 +71,7 @@ One round, top to bottom. **Solid** boxes are built and **dashed** ones are plan
 | RL-5 | The agent runtime: roles, model slots, backtest and paper | ✅ built |
 | RL-6 | The trainers: the all-answers update, GRPO, PPO and SAC | ✅ built |
 | RL-7a | Rounds on history and the gate: walk forward, stop rules, what a window can prove, looks, lineage; the `local` target | ✅ built |
-| RL-7b | The paper period, release and roll back; rounds of your own code | next |
+| RL-7b | The paper period, release and roll back; rounds of your own code | ✅ built |
 
 **Contents:** [Install](#install) · [Commands](#commands) · [The configuration](#the-configuration) · [Data](#data) · [The replayed market](#the-replayed-market) · [Running agents](#running-agents) · [Rewards](#rewards) · [The pattern report](#the-pattern-report) · [Training a round](#training-a-round) · [Rounds and the gate](#rounds-and-the-gate) · [The journal](#the-journal) · [Development](#development)
 
@@ -103,7 +103,7 @@ python -m pip install ".[rl-llm,rl-policy]"
 ## Commands
 
 ```bash
-milli-agents init my-system                      # writes a sample configuration and its own-code file
+milli-agents init my-system                      # writes a sample configuration and its own-code example
 milli-agents init team --sample two-agents       # writes a team of two that runs at once, with nothing to download
 milli-agents backtest team/milli-agents.yaml     # runs the agents over the data, a step at a time
 milli-agents paper team/milli-agents.yaml --as-of 2026-01-20T00:00:00Z --for 1d   # a paper day, as if it were then
@@ -115,6 +115,9 @@ milli-agents journal my-journal.sqlite           # says what a journal file hold
 milli-agents init learn --sample learning        # a team whose trader learns, from a tiny model made here (rl-llm extra)
 milli-agents rounds learn/milli-agents.yaml      # trains the slot in rounds on history, each candidate past the gate
 milli-agents series learn/series/trader          # says what each round did, and the best so far
+milli-agents paper learn/milli-agents.yaml --candidate 3   # round 3's candidate on its own paper account
+milli-agents release learn/milli-agents.yaml --round 3     # the agents run it from now on, after its paper period
+milli-agents rollback learn/milli-agents.yaml              # back to what ran before it
 ```
 
 `check` exits with 0 when the configuration is valid and with 2 when it is not. A refused configuration names the setting each problem is about, and lists every wrong setting together:
@@ -563,7 +566,37 @@ A window allows ten comparisons (`gate.looks`), each at 0.05/10, so that trying 
 
 **Each round is a job**, the contract every compute target runs: a folder with `job.json` (the slot's settings, the parts of time, the base, the parent by path and digest, the seed and the blocks) and `market.jsonl` (the market up to the window's end and a horizon after, nothing later, checked against its digest), run as `python -m milli_rl.job <folder>`. It writes `out/round.json` and `out/candidate` as a round from Python does, `out/blocks.json` with the parent's and the candidate's score in each block, and, for a language-model slot, `out/patterns.json`: the parent's pattern report on the training episodes, whose losing slices the round sampled twice as often. A job that fails writes `out/failed.json`. The `local` target runs it as a process of its own beside your own; a target can be asked to `submit`, give a job's `status` and `logs`, `stop` it and `fetch` what it wrote. The other targets (`milli`, `docker`, `aws`, `azure`, `gcp`) come in later steps, and naming one refuses the rounds with the step that builds it.
 
-For now rounds train one asset a slot (name it in the agent's `assets` when the data has more), a slot that learns cannot listen to another agent (RL-16), and rounds of your own code (`algo: custom`) come in RL-7b.
+For now rounds train one asset a slot (name it in the agent's `assets` when the data has more), and a slot that learns cannot listen to another agent (RL-16).
+
+### Paper period, release and roll back
+
+A candidate the gate calls `better` becomes the parent of the next round at once, but the agents go on running what they ran until its owner releases it, after a paper period on time it was not judged on:
+
+```bash
+milli-agents paper learn/milli-agents.yaml --candidate 3     # 14 days as time passes (release.paper_days)
+milli-agents paper learn/milli-agents.yaml --candidate 3 --as-of 2026-02-10T00:00:00Z --for 14d   # or on data you have
+milli-agents release learn/milli-agents.yaml --round 3
+milli-agents rollback learn/milli-agents.yaml
+```
+
+`paper --candidate N` runs the team with the slot's agent on round N's candidate (and the other agents on their own releases, if any), trading a paper account of its own, into a new journal in the series folder (`paper/round-NNN-K.sqlite`). Each run is recorded in `paper.json`: its journal and the journal's digest, its first and last moment, its clock (as time passed, or replayed as of a moment), and the version the candidate's decisions carry. A run replayed as of a moment must start after the candidate's scoring window and the horizon after it.
+
+`release --round N` refuses a candidate the gate did not call `better`, and one whose paper runs together cover fewer than `release.paper_days` days (14). A run counts when it ran to its end without skipping a moment (a machine that slept skips them), while its journal is unchanged, and when every decision of the slot's agent in it carries the candidate's version, one version for all its runs. It counts only the moments, a step each, at which every asset the agent decided on had new market data (a bar less than a step old, or less than the time between its bars). Past the data's end, or in a hole in it, the agents decide on the last price known, which is no time on paper. So a run on a file or made-up data that has ended counts nothing, and a source that stalls costs the time it stalls past a step (or past the time between its bars). Overlapping runs count their time once, and `release` says why each run that does not count, or counts less than it ran, does so. Released, the candidate is what `backtest` and `paper` run for the slot's agent, and each says so; `rollback` returns to what the agents ran before the current release: the release before it, or the configuration's own model. A candidate whose files changed since the gate judged it is not released, and a release whose files changed is not run. `releases.json` in the series folder keeps every release and roll back. The agents run the releases of the series in the default folder (`series/<slot>`), not of one named with `--series`.
+
+### Your own code
+
+A slot with `algo: custom` learns in rounds by your own code, a Python file with two functions:
+
+```python
+def train(context):  # learn from the round, write what to keep at context.artifact, return its path
+    ...
+
+
+def load(artifact):  # what act(observation) answers with: one of the agent's answers, or a share
+    ...
+```
+
+`context` holds the round's episodes (`context.episodes`: each with its `state`, the `position` held and what came `later`), its validation and replayed episodes, `context.reward(episode, answer)` by the slot's rewards, `context.replay(start, end)` (the replayed market, a step at a time, as the policy trainers learn on it), the parent's artifact (`context.parent`), the slot's `params`, `seed` and the round's budget. The file travels in the job (`code/`, checked by its digest), and the round scores the parent's and the candidate's `act` as it scores any slot, with what the agent runtime gives `act` and reading its answers as the runtime reads them (text for a slot with answers, a share from -1 to 1 otherwise; anything else stops the round), so the gate judges your code as it judges the built-in trainers. `train` sees nothing known at or after the scoring window's start, and `context.replay` ends by the validation part's end. Each way of scoring loads the policy afresh, in a module that never trained, as the runtime loads it. An artifact folder may hold no hidden files (named with a leading dot), since a model's digest and version leave those out. A candidate on paper or released runs by the copy of the code the gate judged it with, not by the file beside the configuration now. Own code runs in the round's process, so it is trusted code: these checks keep out lookahead by mistake, not code written to read the job's files. A first round with no artifact to start from (no `model` on the agent) is compared with holding nothing; one that does not trade needs an artifact to start from. `milli-agents init` writes an example, `my_rl/policy.py`: a bandit that learns which answer earned most after each kind of news item or move, with nothing but Python. Own code imports only what is installed where its round runs: a file beside it is not taken into the job yet (the Docker target will pack it, RL-20).
 
 ## The journal
 

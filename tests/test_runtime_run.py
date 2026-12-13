@@ -210,7 +210,15 @@ def test_a_policy_must_give_a_share_and_a_chooser_text(tmp_path):
         def answer(self, ask):
             return self.value
 
-    for value, said in [(1.5, "gave 1.5: a policy gives the share"), (True, "gave True"), ("long", "gave 'long'")]:
+    huge = 10**5000  # past any float, and too long to print: refused as a share, said in words
+    cases = [
+        (1.5, "gave 1.5: a policy gives the share"),
+        (True, "gave True"),
+        ("long", "gave 'long'"),
+        (huge, "gave an integer of 16610 bits"),
+        (-(10**400), "gave an integer of 1329 bits"),
+    ]
+    for value, said in cases:
         team = Team(loads(tmp_path, {"trader": trader()}), tmp_path, load=lambda *a, value=value, **k: Gives(value))
         team.members[0].answers = None
         with pytest.raises(ModelError, match=said):
@@ -1032,3 +1040,25 @@ def test_paper_pulls_each_source_at_hand_from_the_oldest_record_of_it_a_state_ca
     assert prices.starts[0] is None and set(prices.starts[1:]) == {start - timedelta(minutes=23)}  # its own 24 bars
     assert set(news.starts[1:]) == {start - timedelta(days=13)}  # the item, about an asset not priced yet
     assert set(later.starts[1:]) == {start}  # nothing of it is known at the first moment
+
+
+def test_paper_counts_new_data_by_the_bars_a_run_has_seen_though_its_agents_are_shown_one(tmp_path):
+    # Bars every 6 hours, a step of 3: each moment between two bars still has new data, though
+    # what is kept of the source after the first moment is the one bar the agent is shown.
+    class Flat:
+        version = "flat"
+
+        def answer(self, ask):
+            return "flat"
+
+    data = {"adapter": "synthetic", "seed": 3, "bar": "6h", "bars": 40, "assets": {"BTC-USD": 95000.0}}
+    env = {"step": "3h", "horizon": "3h", "bars_shown": 1, "items_shown": 0}
+    config = loads(tmp_path, {"trader": trader(env=env)}, data)
+    team = Team(config, tmp_path, load=lambda *a, **k: Flat())
+    start, end = BEGINS + timedelta(hours=48), BEGINS + timedelta(hours=96)
+    ran = paper(config, tmp_path, Journal(), start, end, clock=ReplayClock(start), team=team)
+    assert ran.fresh["BTC-USD"] == tuple(moments(start, end, "3h"))
+    # Past the data's end (40 bars of 6 hours: 240 hours) nothing is new.
+    late = BEGINS + timedelta(hours=250)
+    ran = paper(config, tmp_path, Journal(), late, late + timedelta(hours=12), clock=ReplayClock(late), team=team)
+    assert ran.fresh == {}

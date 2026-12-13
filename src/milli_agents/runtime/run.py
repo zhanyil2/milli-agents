@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,9 @@ class Ran:
     failed: bool = False  # it stopped as a model could not answer
     assets: int = 0  # that the trader decided on
     most_held: float = 0.0  # the largest share of the worth its answers hold in one asset
+    fresh: Mapping[str, tuple[datetime, ...]] = field(
+        default_factory=dict
+    )  # a paper run: each asset's moments with new data
 
 
 class Clock:
@@ -347,6 +350,8 @@ def paper(
     say = told or (lambda line: None)
     froms: dict[str, datetime] | None = None
     last = end
+    fresh: dict[str, list[datetime]] = {}
+    known: dict[str, list[datetime]] = {}  # each asset's latest bar times, across moments
     for at in times:
         clock.wait_until(at)
         if clock.now() - at >= step:
@@ -362,6 +367,8 @@ def paper(
             froms = {name: since[name] if begins is None else begins for name, begins in froms.items()}
         if run.broker is None:
             run.check_calls(market, len(times))  # the assets known at its first moment
+        for asset in fresh_at(market, at, team.env.step, known):
+            fresh.setdefault(asset, []).append(at)
         if not run.trade(market, at):
             say(f"{stamp(at)}: stopped: {run.stopped}")
             last = at
@@ -375,4 +382,25 @@ def paper(
     if run.broker is not None:
         run.broker.update(market)
     run.join(market, last)
-    return run.ran()
+    return replace(run.ran(), fresh={asset: tuple(ats) for asset, ats in fresh.items()})
+
+
+def fresh_at(market: Market, at: datetime, step: str, known: dict[str, list[datetime]] | None = None) -> list[str]:
+    """The assets of `market` with new data at `at`: a bar known less than a step ago, or less
+    than the shortest time between its last few bars (a daily bar, a day). Past it the team decides
+    on the last price known, which is no new time on paper. The time between bars, not a bar's own
+    span, since that would count a source's delay too; the shortest, so a hole just before the
+    data ends does not stretch it. `known` keeps the bar times seen at earlier moments of a run, for
+    a market narrowed to the bars its agents are still shown."""
+    reach = timedelta(seconds=seconds(step))
+    known = {} if known is None else known
+    view = market.view(at)
+    fresh = []
+    for asset in market.assets:
+        times = sorted({*known.get(asset, ()), *(bar.at for bar in view.bars(asset, last=4))})[-4:]
+        known[asset] = times
+        if times:
+            gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
+            if at - times[-1] < max(reach, min(gaps, default=reach)):
+                fresh.append(asset)
+    return fresh

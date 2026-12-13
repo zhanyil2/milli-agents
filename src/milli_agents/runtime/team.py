@@ -77,11 +77,22 @@ def runnable(config: Config) -> list[str]:
     return problems
 
 
+def said_of(answer: Any) -> str:
+    """An answer as words for a message: an integer too long to print (Python refuses past 4300
+    digits) is described, not printed."""
+    if isinstance(answer, numbers.Integral) and not isinstance(answer, bool) and abs(answer) >= 10**30:
+        return f"an integer of {answer.bit_length()} bits"
+    return repr(answer)
+
+
 class Team:
     """The agents of `config`, with their models loaded from the configuration's `folder`.
-    `load` loads a model (`load_model`'s arguments); its keyword `options` are passed on."""
+    `models` names, for an agent, another model to run than its own (a candidate on paper, or a
+    released one): a path, or for own code a path and the code to load it by (the copy of the
+    code that the gate judged it with). `load` loads a model (`load_model`'s arguments); its keyword `options` are
+    passed on."""
 
-    def __init__(self, config: Config, folder: Path, *, load=load_model, **options):
+    def __init__(self, config: Config, folder: Path, *, models=None, load=load_model, **options):
         problems = runnable(config)
         if problems:
             raise RunError(problems)
@@ -101,13 +112,17 @@ class Team:
                 env,
                 writes=slot is not None and slot.algo == "grpo",
             )
+            chosen = models.get(name) if models else None
+            model, code = chosen if isinstance(chosen, tuple) else (chosen, None)
             try:
                 member.model = load(
-                    agent.model,
+                    agent.model if model is None else str(model),
                     folder,
                     name,
                     bars=env.bars_shown,
-                    code=slot.code if slot is not None and slot.algo == "custom" else None,
+                    code=(str(code) if code is not None else slot.code)
+                    if slot is not None and slot.algo == "custom"
+                    else None,
                     most_calls=agent.most_calls,
                     most_tokens=slot.params.max_completion_length if member.writes else 64,
                     **options,
@@ -196,10 +211,14 @@ class Team:
         it, so "long, then flat" means nothing."""
         if member.answers is not None or member.writes:
             if not isinstance(answer, str):
-                raise ModelError(f"{member.name} answered {answer!r}, which is not text")
+                raise ModelError(f"{member.name} answered {said_of(answer)}, which is not text")
             return meaning_of(answer, member.means)
-        if isinstance(answer, bool) or not isinstance(answer, numbers.Real) or not -1 <= float(answer) <= 1:
+        if isinstance(answer, numbers.Integral) and not isinstance(answer, bool):
+            share = -1 <= answer <= 1  # as an integer: float() of a huge one overflows
+        else:
+            share = not isinstance(answer, bool) and isinstance(answer, numbers.Real) and -1 <= float(answer) <= 1
+        if not share:
             raise ModelError(
-                f"{member.name} gave {answer!r}: a policy gives the share of the worth to hold, from -1 to 1"
+                f"{member.name} gave {said_of(answer)}: a policy gives the share of the worth to hold, from -1 to 1"
             )
         return float(answer)

@@ -35,9 +35,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from .config import Config, Rounds, model_kind, seconds
+from .config import Config, Rounds, model_kind, seconds, team_answers
 from .gate import Looks, answers_spread, compare, provable, trading_spread
 from .journal import stamp, utc
 from .market import Market, MarketError
@@ -213,7 +214,13 @@ def _what_learns(config: Config, folder: Path, slot_name: str) -> dict[str, Any]
     slot = optimize.slots[slot_name]
     agent = config.agents[slot_name]
     if slot.algo == "custom":
-        raise RoundsError("rounds of own code (algo: custom) come with train(context), in RL-7b")
+        if not slot.reward:
+            raise RoundsError(
+                f"optimize.slots.{slot_name}.reward is empty: a round of own code is scored by the slot's "
+                "rewards, such as [{fn: pnl_net}]"
+            )
+        if not (folder / slot.code).is_file():
+            raise RoundsError(f"optimize.slots.{slot_name}.code: no file {slot.code} beside the configuration")
     if slot.algo in POLICY_ALGOS and agent.role != "trader":
         raise RoundsError(
             f"agents.{slot_name} is an {agent.role}, and a slot trained by {slot.algo} gives a share of the worth "
@@ -232,13 +239,19 @@ def _what_learns(config: Config, folder: Path, slot_name: str) -> dict[str, Any]
     first_parent = None
     if agent.model is not None:
         kind, rest = model_kind(agent.model)
+        if slot.algo == "custom" and kind == "onnx":  # own code's artifact may be any file
+            kind = "weights"
         if kind != "weights":
             raise RoundsError(
                 f"agents.{slot_name}.model is {agent.model!r}: rounds start from a folder of weights (or, for a "
                 "language model, a name on the hub), not from a model of kind " + kind
             )
         where = Path(rest) if Path(rest).is_absolute() else folder / rest
-        if slot.algo in LLM_ALGOS:
+        if slot.algo == "custom":
+            if not where.exists():
+                raise RoundsError(f"agents.{slot_name}.model, {rest}, is not there: the artifact own code starts from")
+            first_parent = str(where.resolve())
+        elif slot.algo in LLM_ALGOS:
             if (where / "adapter_config.json").is_file():
                 raise RoundsError(
                     f"agents.{slot_name}.model, {rest}, is an adapter: rounds start from its base model's folder "
@@ -251,16 +264,36 @@ def _what_learns(config: Config, folder: Path, slot_name: str) -> dict[str, Any]
             first_parent = str(where.resolve())
     elif slot.algo in LLM_ALGOS:
         raise RoundsError(f"agents.{slot_name}.model is required: a language-model slot starts from a base model")
-    return {"name": slot_name, "slot": slot, "agent": agent, "base": base, "first_parent": first_parent}
+    answers, means = team_answers(config, slot_name)
+    judged = slot
+    if slot.algo == "custom":  # judged by the agent's answers and what they mean
+        judged = SimpleNamespace(algo="custom", env=slot.env, reward=slot.reward, answers=answers, means=means)
+        from milli_rl.scoring import trades
+
+        if first_parent is None and not trades(judged):
+            raise RoundsError(
+                f"agents.{slot_name}.model is required: own code that does not trade has no first parent to be "
+                "compared with (a trading slot's is holding nothing). Name the artifact its first round starts from"
+            )
+    return {
+        "name": slot_name,
+        "slot": slot,
+        "agent": agent,
+        "base": base,
+        "first_parent": first_parent,
+        "answers": answers,
+        "means": means,
+        "judged": judged,
+    }
 
 
 def _base_key(base: str | None, first_parent: str | None) -> str:
     """The lineage's root, as the looks count it: the base's digest, or a new policy."""
-    from milli_rl.trainers import digest_of_folder
+    from milli_rl.trainers import digest_of_path
 
     for root in (base, first_parent):
         if root is not None:
-            return digest_of_folder(Path(root)) if Path(root).is_dir() else f"hub:{root}"
+            return digest_of_path(Path(root)) if Path(root).exists() else f"hub:{root}"
     return "new"
 
 
@@ -309,7 +342,13 @@ def run(
         "base": learns["base"],
         "first_parent": learns["first_parent"],
         "lineage_root": base_key,
+        "code": slot.code if slot.algo == "custom" else None,
     }
+    if (series / "releases.json").exists() and not (series / "lineage.json").exists():
+        raise RoundsError(
+            f"{series} holds releases but no lineage: rounds would write over the candidates released. Put the "
+            "lineage back, or start a series in another folder (--series)"
+        )
     known = _read(series / "series.json", SERIES_FORMAT)
     if known is None:
         if series.exists() and any(series.iterdir()):
@@ -361,7 +400,7 @@ def run(
                 f"({stamp(times.window[0])} to {stamp(times.window[1] + gap)})"
             )
             break
-        could, blocks = can_prove(market, asset, slot, times.window, optimize.gate, agent.role)
+        could, blocks = can_prove(market, asset, learns["judged"], times.window, optimize.gate, agent.role)
         if could > gain:
             stopped = (
                 f"collect more data first: round {k}'s window of {blocks} blocks can prove a gain of {could:.6g} a "
@@ -375,9 +414,9 @@ def run(
         best = lineage["best"]
         parent = (None if best is None else str(series / best["path"])) or learns["first_parent"]
         if best is not None:
-            from milli_rl.trainers import digest_of_folder
+            from milli_rl.trainers import digest_of_path
 
-            if digest_of_folder(Path(parent)) != best["digest"]:
+            if digest_of_path(Path(parent)) != best["digest"]:
                 raise RoundsError(
                     f"the best so far, round {best['round']}'s candidate in {parent}, has changed since the gate "
                     "judged it: its digest differs. Put it back, or start a new series"
@@ -387,7 +426,7 @@ def run(
             f"{stamp(times.window[1])}, from {'round ' + str(best['round']) if best else 'the base'}"
         )
         record = _one_round(
-            k, series, market, asset, slot, agent, learns, times, parent, compute, device, gain, optimize
+            k, series, market, asset, slot, agent, learns, times, parent, compute, device, gain, optimize, folder
         )
         if record["status"] == "done":
             look = looks.take(*window_key)
@@ -457,11 +496,11 @@ def _same_rounds(done: list[dict[str, Any]], market: Market, asset: str, slot: A
             )
 
 
-def _one_round(k, series, market, asset, slot, agent, learns, times, parent, compute, device, gain, optimize):
+def _one_round(k, series, market, asset, slot, agent, learns, times, parent, compute, device, gain, optimize, folder):
     """Write round `k`'s job, run it on `compute`, and read its blocks back."""
     from milli_rl.job import FORMAT
     from milli_rl.scoring import blocks_of
-    from milli_rl.trainers import digest_of_folder
+    from milli_rl.trainers import digest_of_path
 
     job = series / "rounds" / f"{k:03d}" / "job"
     if job.exists():  # a round that did not finish: begun again
@@ -483,7 +522,7 @@ def _one_round(k, series, market, asset, slot, agent, learns, times, parent, com
         "market_digest": digest,
         "base": learns["base"],
         "parent": parent,
-        "parent_digest": None if parent is None else digest_of_folder(Path(parent)),
+        "parent_digest": None if parent is None else digest_of_path(Path(parent)),
         "parts": {
             "train": [stamp(times.train[0]), stamp(times.train[1])],
             "validation": [stamp(times.validation[0]), stamp(times.validation[1])],
@@ -495,6 +534,19 @@ def _one_round(k, series, market, asset, slot, agent, learns, times, parent, com
         "seed": k,
         "device": device,
     }
+    if slot.algo == "custom":  # the code travels in the job, with what its answers mean
+        import shutil
+
+        code = job / "code" / Path(slot.code).name
+        code.parent.mkdir()
+        shutil.copy2(folder / slot.code, code)
+        spec.update(
+            code=code.relative_to(job).as_posix(),
+            code_digest=digest_of_path(code),
+            answers=learns["answers"],
+            means=learns["means"],
+            budget_usd=None if optimize.budget is None else optimize.budget.per_round_usd,
+        )
     _write(job / "job.json", spec)
     started = time.monotonic()
     running = compute.submit(job)
@@ -513,6 +565,7 @@ def _one_round(k, series, market, asset, slot, agent, learns, times, parent, com
         "parent": "base" if parent is None else _relative(parent, series),
         "parent_digest": spec["parent_digest"],
         "market_digest": digest,
+        **({"code_digest": spec["code_digest"]} if "code_digest" in spec else {}),  # what own code was judged by
         "smallest_gain": gain,
         "seconds": round(time.monotonic() - started, 3),
     }
@@ -526,7 +579,7 @@ def _one_round(k, series, market, asset, slot, agent, learns, times, parent, com
     blocks_said = json.loads((out / "blocks.json").read_text(encoding="utf-8"))
     candidate = out / "candidate"
     record["candidate"] = _relative(str(candidate), series)
-    record["candidate_digest"] = digest_of_folder(candidate)
+    record["candidate_digest"] = digest_of_path(candidate)
     record["kind"] = blocks_said["kind"]
     record["_blocks"] = blocks_said
     return record
