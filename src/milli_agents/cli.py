@@ -7,9 +7,10 @@ import argparse
 import json
 import os
 import sys
-from datetime import timedelta
+from datetime import UTC, timedelta
 from importlib import resources
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .config import ConfigError, dump_yaml, load_config, seconds
@@ -307,12 +308,22 @@ def _ran(args: argparse.Namespace, ran, how: str) -> None:
     print(f"  digest: {ran.digest}")
 
 
+def _released(config, folder: Path, but: str | None = None) -> dict[str, Any]:
+    """What each slot's agent runs (but `but`'s): its current release, said in a line."""
+    from .release import released_models
+
+    found = {name: chosen for name, chosen in released_models(config, folder).items() if name != but}
+    for name, (_, number) in found.items():
+        print(f"{name} runs the candidate of round {number}, released (series/{name})")
+    return {name: model for name, (model, _) in found.items()}
+
+
 def _backtest(args: argparse.Namespace) -> int:
     from .runtime.run import backtest
     from .runtime.team import Team
 
     config, folder = load_config(args.config), args.config.parent
-    team = Team(config, folder)
+    team = Team(config, folder, models=_released(config, folder))
     start, end = args.start, args.end
     if start is None or end is None:  # the whole stretch of the data, less the returns' horizons
         known = [bar.at for source in open_sources(config, folder).values() for bar in source.bars()]
@@ -333,10 +344,34 @@ def _paper(args: argparse.Namespace) -> int:
     from .runtime.team import Team
 
     config, folder = load_config(args.config), args.config.parent
-    team = Team(config, folder)
+    on_paper = None
+    if args.candidate is not None:  # a candidate's paper period, on its own paper account
+        from .release import candidate, model_of, series_of
+
+        slot, series = series_of(config, folder, args.slot, args.series)
+        record = candidate(series, args.candidate)
+        # The rest of the team as it runs after the release: their own releases, if any.
+        models = {
+            **_released(config, folder, but=slot),
+            slot: model_of(series, record, config.optimize.slots[slot].algo),
+        }
+        on_paper = (slot, series, record)
+    elif args.slot is not None or args.series is not None:
+        raise MarketError("--slot and --series name a candidate's slot and series: give --candidate with them")
+    else:
+        models = _released(config, folder)
+    team = Team(config, folder, models=models)
     clock = ReplayClock(args.as_of) if args.as_of is not None else WallClock()
     start = first_moment(clock.now(), team.env.step)
-    end = start + timedelta(seconds=seconds(args.for_))
+    if on_paper is not None:
+        from .release import check_paper_start
+
+        if args.as_of is not None:
+            check_paper_start(config, on_paper[0], on_paper[2], start)
+        if args.journal is None:
+            args.journal = _next_journal(on_paper[1], on_paper[2]["round"])
+    for_ = args.for_ or (f"{config.optimize.release.paper_days}d" if on_paper is not None else "1d")
+    end = start + timedelta(seconds=seconds(for_))
     how = f"Paper as of {stamp(args.as_of)}, from" if args.as_of is not None else "Paper from"
     if args.as_of is None:
         print(f"On paper from {stamp(start)} to {stamp(end)}: stop it with Ctrl+C.", flush=True)
@@ -348,7 +383,67 @@ def _paper(args: argparse.Namespace) -> int:
             print(f"Stopped. {journal.counts()['decisions']} decisions are in the journal.", file=sys.stderr)
             return 130
     _ran(args, ran, how)
+    if on_paper is not None:
+        from .release import paper_days, record_paper
+
+        slot, series, record = on_paper
+        version = next(member.model.version for member in team.members if member.name == slot)
+        clock_said = f"replayed as of {stamp(args.as_of)}" if args.as_of is not None else "as time passed"
+        record_paper(series, record, args.journal, ran, version, clock_said, slot)
+        days, _, why = paper_days(series, record, slot)
+        needed = config.optimize.release.paper_days
+        print(f"  paper period of round {record['round']}: {days:.2f} of the {needed} days it needs before release")
+        for reason in why:
+            print(f"    not counted: {reason}")
     return 1 if ran.failed else 0
+
+
+def _next_journal(series: Path, number: int) -> Path:
+    """A new journal for a paper run of round `number`'s candidate, in the series' `paper` folder."""
+    folder = series / "paper"
+    folder.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while (folder / f"round-{number:03d}-{n}.sqlite").exists():
+        n += 1
+    return folder / f"round-{number:03d}-{n}.sqlite"
+
+
+def _release(args: argparse.Namespace) -> int:
+    from .release import release, series_of
+
+    config = load_config(args.config)
+    slot, series = series_of(config, args.config.parent, args.slot, args.series)
+    done = release(config, slot, series, args.round, utc(_now()))
+    print(
+        f"released round {done['round']} of {slot}: {done['candidate']}, after {done['paper_days']:.2f} days on paper"
+    )
+    default = (args.config.parent / "series" / slot).resolve()
+    print(
+        f"backtest and paper now run it for {slot}"
+        if Path(series).resolve() == default
+        else f"backtest and paper run the releases of series/{slot} beside the configuration, not of {series}"
+    )
+    return 0
+
+
+def _rollback(args: argparse.Namespace) -> int:
+    from .release import rollback, series_of
+
+    config = load_config(args.config)
+    slot, series = series_of(config, args.config.parent, args.slot, args.series)
+    back_to = rollback(series, utc(_now()))
+    print(
+        f"{slot} runs the candidate of round {back_to} again"
+        if back_to is not None
+        else f"{slot} runs the configuration's own model again"
+    )
+    return 0
+
+
+def _now():
+    from datetime import datetime
+
+    return datetime.now(UTC)
 
 
 def _rounds(args: argparse.Namespace) -> int:
@@ -434,7 +529,18 @@ def main(argv: list[str] | None = None) -> int:
         help="as if it were this time, on data that exists: a paper day at once",
     )
     papered.add_argument(
-        "--for", dest="for_", type=_duration, default="1d", metavar="TIME", help="how long; 1d left out"
+        "--for",
+        dest="for_",
+        type=_duration,
+        metavar="TIME",
+        help="how long; left out: 1d, or for a candidate the paper_days of release",
+    )
+    papered.add_argument(
+        "--candidate", type=int, metavar="ROUND", help="run a round's candidate for its slot: its paper period"
+    )
+    papered.add_argument("--slot", help="with --candidate: the slot; left out: the only one")
+    papered.add_argument(
+        "--series", type=Path, metavar="FOLDER", help="with --candidate: the series; left out: series/<slot>"
     )
     papered.add_argument("--journal", type=Path, metavar="FILE", help="a new journal to write; left out: none is kept")
     papered.add_argument("--history", type=_duration, metavar="TIME", help=HISTORY)
@@ -447,6 +553,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     rounds.add_argument("--device", help="cpu, cuda or mps; left out: the best there is")
     rounds.set_defaults(run=_rounds)
+    released = commands.add_parser("release", help="release a round's candidate after its paper period")
+    released.add_argument("config", type=Path)
+    released.add_argument("--round", type=int, required=True, metavar="ROUND")
+    released.add_argument("--slot", help="left out: the only one")
+    released.add_argument("--series", type=Path, metavar="FOLDER", help="left out: series/<slot> beside it")
+    released.set_defaults(run=_release)
+    rolled = commands.add_parser("rollback", help="return to what the agents ran before the current release")
+    rolled.add_argument("config", type=Path)
+    rolled.add_argument("--slot", help="left out: the only one")
+    rolled.add_argument("--series", type=Path, metavar="FOLDER", help="left out: series/<slot> beside it")
+    rolled.set_defaults(run=_rollback)
     series = commands.add_parser("series", help="say what each round of a series did, and the best so far")
     series.add_argument("folder", type=Path)
     series.add_argument("--json", action="store_true", help="the lineage as JSON")

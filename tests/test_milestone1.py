@@ -114,3 +114,24 @@ def test_a_candidate_that_only_trades_more_often_does_not_win(sample):
         assert often.accounts[0]["turnover"] > 0.4 * len(blocks) > half.accounts[0]["turnover"]
         verdict = compare(block_scores([half], blocks), block_scores([often], blocks), slot.smallest_gain)
         assert verdict.verdict != "better", (start, verdict)
+
+
+def test_a_candidate_of_the_rounds_runs_on_paper_in_the_agent_runtime(sample, capsys):
+    # The paper period runs round 1's candidate, an adapter on the tiny base, as the agents run
+    # models: its decisions carry the version of the adapter's and the base's files.
+    from datetime import timedelta
+
+    from milli_agents.journal import Journal, stamp, utc
+
+    series = sample / "series" / "trader"
+    if not (series / "lineage.json").exists():
+        assert main(["rounds", str(sample / "milli-agents.yaml"), "--device", "cpu"]) == 0
+    lineage = json.loads((series / "lineage.json").read_text(encoding="utf-8"))
+    after = stamp(utc(lineage["rounds"][0]["times"]["window"][1]) + timedelta(days=1))
+    capsys.readouterr()
+    config = str(sample / "milli-agents.yaml")
+    assert main(["paper", config, "--candidate", "1", "--as-of", after, "--for", "1d"]) == 0
+    assert "paper period of round 1: 1.00 of the 14 days it needs before release" in capsys.readouterr().out
+    with Journal(series / "paper" / "round-001-1.sqlite", create=False) as kept:
+        versions = {d.version for d in kept.decisions("trader")}
+    assert len(versions) == 1 and next(iter(versions)).startswith("weights:sha256:")

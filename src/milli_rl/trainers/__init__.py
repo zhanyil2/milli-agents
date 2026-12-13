@@ -114,11 +114,26 @@ def versions(*packages: str) -> dict[str, str]:
 
 
 def digest_of_folder(folder: Path) -> str:
-    """`sha256:` and the hash of every file's name and bytes in `folder`, in order of name."""
+    """`sha256:` and the hash of every file's name and bytes in `folder`, in order of name.
+    Hidden files and folders (.DS_Store, .cache) are left out, as the agent runtime leaves them
+    out of a model's version: a look in Finder does not change what was judged."""
     hashed = hashlib.sha256()
-    for path in sorted(p for p in Path(folder).rglob("*") if p.is_file()):
+    found = (p for p in Path(folder).rglob("*") if p.is_file())
+    for path in sorted(p for p in found if not any(part.startswith(".") for part in p.relative_to(folder).parts)):
         hashed.update(path.relative_to(folder).as_posix().encode("utf-8") + b"\0")
         hashed.update(path.read_bytes())
+    return f"sha256:{hashed.hexdigest()}"
+
+
+def digest_of_path(path: Path) -> str:
+    """`digest_of_folder` for a folder; for a file (an own-code artifact may be one), the hash of
+    its name and bytes, as a folder holding only it would hash."""
+    path = Path(path)
+    if path.is_dir():
+        return digest_of_folder(path)
+    hashed = hashlib.sha256()
+    hashed.update(path.name.encode("utf-8") + b"\0")
+    hashed.update(path.read_bytes())
     return f"sha256:{hashed.hexdigest()}"
 
 

@@ -24,8 +24,8 @@ reached, or asked past its `most_calls`), with every decision made until then in
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,7 @@ class Ran:
     failed: bool = False  # it stopped as a model could not answer
     assets: int = 0  # that the trader decided on
     most_held: float = 0.0  # the largest share of the worth its answers hold in one asset
+    data_until: datetime | None = None  # a paper run: how far new market data reached (`fresh_until`)
 
 
 class Clock:
@@ -375,4 +376,20 @@ def paper(
     if run.broker is not None:
         run.broker.update(market)
     run.join(market, last)
-    return run.ran()
+    ran = run.ran()
+    return replace(ran, data_until=fresh_until(market, sorted(run.traded) or list(market.assets), team.env.step))
+
+
+def fresh_until(market: Market, assets: Sequence[str], step: str) -> datetime | None:
+    """Until when new data came for every one of `assets`: each one's latest bar and the time it
+    stands for, its own length (a daily bar, a day) or a step, whichever is longer. A paper run
+    past it decides on the last price known, which is no new time on paper."""
+    reach = timedelta(seconds=seconds(step))
+    until = []
+    for asset in assets:
+        if asset not in market.assets:
+            return None
+        bar = market.view(market.last(asset)).bars(asset, last=1)[-1]
+        length = bar.at - bar.start if bar.start is not None else reach
+        until.append(bar.at + max(reach, length))
+    return min(until) if until else None

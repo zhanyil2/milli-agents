@@ -79,9 +79,12 @@ def runnable(config: Config) -> list[str]:
 
 class Team:
     """The agents of `config`, with their models loaded from the configuration's `folder`.
-    `load` loads a model (`load_model`'s arguments); its keyword `options` are passed on."""
+    `models` names, for an agent, another model to run than its own (a candidate on paper, or a
+    released one): a path, or for own code a path and the code to load it by (the copy of the
+    code that the gate judged it with). `load` loads a model (`load_model`'s arguments); its keyword `options` are
+    passed on."""
 
-    def __init__(self, config: Config, folder: Path, *, load=load_model, **options):
+    def __init__(self, config: Config, folder: Path, *, models=None, load=load_model, **options):
         problems = runnable(config)
         if problems:
             raise RunError(problems)
@@ -101,13 +104,17 @@ class Team:
                 env,
                 writes=slot is not None and slot.algo == "grpo",
             )
+            chosen = models.get(name) if models else None
+            model, code = chosen if isinstance(chosen, tuple) else (chosen, None)
             try:
                 member.model = load(
-                    agent.model,
+                    agent.model if model is None else str(model),
                     folder,
                     name,
                     bars=env.bars_shown,
-                    code=slot.code if slot is not None and slot.algo == "custom" else None,
+                    code=(str(code) if code is not None else slot.code)
+                    if slot is not None and slot.algo == "custom"
+                    else None,
                     most_calls=agent.most_calls,
                     most_tokens=slot.params.max_completion_length if member.writes else 64,
                     **options,

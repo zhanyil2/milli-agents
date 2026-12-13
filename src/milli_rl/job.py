@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import sys
 import traceback
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -70,7 +71,7 @@ def read(folder: Path) -> dict[str, Any]:
 
 def run(folder: Path) -> dict[str, Any]:
     """Run the job in `folder` and write its `out`. Returns what `blocks.json` holds."""
-    from .trainers import digest_of_folder, run_round
+    from .trainers import digest_of_path, run_round
 
     folder = Path(folder)
     spec = read(folder)
@@ -78,7 +79,7 @@ def run(folder: Path) -> dict[str, Any]:
     slot = _slot(spec["slot"])
     asset = spec["asset"]
     parent = None if spec.get("parent") is None else Path(spec["parent"])
-    if parent is not None and digest_of_folder(parent) != spec.get("parent_digest"):
+    if parent is not None and digest_of_path(parent) != spec.get("parent_digest"):
         raise JobError(f"the parent's weights in {parent} are not those job.json names: their digest differs")
     parts = {
         name: _span(spec["parts"].get(name), f"parts.{name}") for name in ("train", "validation", "scoring", "earlier")
@@ -87,6 +88,8 @@ def run(folder: Path) -> dict[str, Any]:
     positions = tuple(float(p) for p in spec.get("positions", [0.0]))
     seed = int(spec.get("seed", 0))
     out = folder / "out"
+    if slot.algo == "custom":
+        return _own_round(spec, folder, market, slot, parts, blocks, positions, seed, parent)
     weights, patterns = None, None
     scoring_rows = _rows(market, asset, parts["scoring"], slot, positions, seed)
     scoring = Stretch(market, asset, *parts["scoring"]) if trades(slot) else None
@@ -129,6 +132,114 @@ def run(folder: Path) -> dict[str, Any]:
     (out / "blocks.json").write_text(json.dumps(said, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     if patterns is not None:  # after the round, which writes into an empty folder
         (out / "patterns.json").write_text(patterns.lines(), encoding="utf-8")
+    return said
+
+
+def _own_round(spec, folder: Path, market: Market, slot, parts, blocks, positions, seed, parent) -> dict[str, Any]:
+    """A round of own code: its `train(context)` writes the candidate, and the parent's and the
+    candidate's `load(artifact).act` are scored as any slot's answers are."""
+    import time
+    from types import SimpleNamespace
+
+    from . import own
+    from .scoring import paired, sequential, single
+    from .trainers import ROUND_FORMAT, digest_of_path
+
+    started = time.monotonic()
+    code = folder / spec["code"]
+    if digest_of_path(code) != spec.get("code_digest"):
+        raise JobError(f"the own code in {code} is not the code job.json names: its digest differs")
+    asset, agent, role = spec["asset"], spec.get("agent", "trader"), spec.get("role", "trader")
+    answers, means = spec.get("answers"), dict(spec.get("means") or {})
+    judged = SimpleNamespace(algo="custom", env=slot.env, reward=slot.reward, answers=answers, means=means)
+    out = folder / "out"
+    out.mkdir(parents=True, exist_ok=False)
+
+    def episodes(span) -> list[dict[str, Any]]:
+        return [row.as_data() for row in _rows(market, asset, span, slot, positions, seed)]
+
+    module = own.module_of(code)
+    # Train sees nothing known at or after the scoring window's start, replay included.
+    window_start = utc(parts["scoring"][0])
+    before_window = market.until(window_start - timedelta(microseconds=1))
+    context = own.Context(
+        episodes=episodes(parts["train"]),
+        validation=episodes(parts["validation"]),
+        earlier=episodes(parts["earlier"]) if parts["earlier"] else [],
+        parts={name: spec["parts"].get(name) for name in ("train", "validation", "earlier")},
+        artifact=out / "candidate",
+        parent=parent,
+        params=dict(slot.params),
+        agent=agent,
+        role=role,
+        answers=answers,
+        means=means,
+        env=json.loads(slot.env.model_dump_json()),
+        rewards=[json.loads(r.model_dump_json()) for r in slot.reward],
+        seed=seed,
+        budget_usd=spec.get("budget_usd"),
+        _market=before_window,
+        _asset=asset,
+        _slot=judged,
+    )
+    shown = own.observation(agent, role, answers, means)
+    rows = _rows(market, asset, parts["scoring"], slot, positions, seed)
+    window = Stretch(market, asset, *parts["scoring"]) if trades(judged) else None
+
+    def scores(decide) -> dict[str, Any]:
+        said = {"single": single(decide, rows, judged)}
+        if window is not None:
+            said["sequential"] = sequential(decide, window, judged, 1)  # one account through the window
+        return said
+
+    def scores_of(artifact: Path, what: str) -> dict[str, Any]:
+        # A fresh module and policy for each way of scoring: nothing train set, and nothing a
+        # policy kept from one pass (later states included), reaches the next.
+        def decide(kind: str):
+            fresh = own.module_of(code, name=f"milli_own_code_{what.split()[-1]}_{kind}")
+            return own.decider(own.loaded(fresh, artifact, what), shown, what, answers)
+
+        said = {"single": single(decide("single"), rows, judged)}
+        if window is not None:
+            said["sequential"] = sequential(decide("sequential"), window, judged, 1)  # one account through it
+        return said
+
+    if parent is None:  # a first round with no artifact: compared with holding nothing
+        before = scores(lambda cases: [0.0] * len(cases))
+    else:
+        before = scores_of(parent, "the parent")
+    candidate = own.trained(module, context)
+    # The runtime loads the artifact in a process that never trained: an artifact that needs the
+    # training module (a pickle of its classes) fails here as it would there.
+    sys.modules.pop("milli_own_code", None)
+    after = scores_of(candidate, "the candidate")
+    kind = "sequential" if window is not None else "single"
+    record = {
+        "format": ROUND_FORMAT,
+        "algo": "custom",
+        "slot": json.loads(slot.model_dump_json()),
+        "code": {"path": spec["code"], "digest": spec["code_digest"]},
+        "parent": "nothing held" if parent is None else {"path": str(parent), "digest": digest_of_path(parent)},
+        "candidate": {"path": "candidate", "digest": digest_of_path(candidate)},
+        "seed": seed,
+        "agent": agent,
+        "role": role,
+        "scores": {
+            "parent": {k: v.as_data() for k, v in before.items()},
+            "candidate": {k: v.as_data() for k, v in after.items()},
+        },
+        "differences": {k: paired(before[k].units, after[k].units, seed=seed).as_data() for k in before},
+        "seconds": round(time.monotonic() - started, 3),
+    }
+    (out / "round.json").write_text(json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n", "utf-8")
+    said = {
+        "format": BLOCKS_FORMAT,
+        "kind": kind,
+        "blocks": [[stamp(a), stamp(b)] for a, b in blocks],
+        "parent": block_scores([before[kind]], blocks),
+        "candidate": block_scores([after[kind]], blocks),
+    }
+    (out / "blocks.json").write_text(json.dumps(said, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return said
 
 
