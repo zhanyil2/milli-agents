@@ -55,7 +55,8 @@ class ReleaseError(MarketError):
 
 def _ill_formed(function):
     """A file of the series that reads as JSON of the right format but lacks what it should
-    hold (edited by hand) is said in words, not as a traceback."""
+    hold (edited by hand) is said in words, not as a traceback. A bug of the code would end the
+    same way, so the words say both (the error stays chained to its cause)."""
 
     @functools.wraps(function)
     def said(*args, **kwargs):
@@ -63,8 +64,9 @@ def _ill_formed(function):
             return function(*args, **kwargs)
         except (KeyError, IndexError, TypeError) as error:
             raise ReleaseError(
-                f"a file of the series is ill-formed ({type(error).__name__}: {error}): put it back as it was written"
-            ) from None
+                f"stopped on {type(error).__name__}: {error}. If a file of the series was edited by hand, put it "
+                "back as it was written; if none was, this is a bug in milli-agents"
+            ) from error
 
     return said
 
@@ -182,6 +184,7 @@ def released_models(config: Config, folder: Path, but: str | None = None) -> dic
     return found
 
 
+@_ill_formed
 def check_paper_start(config: Config, slot: str, record: dict[str, Any], start: datetime) -> None:
     """A paper run replayed as of `start` must begin after the candidate's window and a horizon."""
     horizon = timedelta(seconds=seconds(config.optimize.slots[slot].env.horizon))

@@ -113,15 +113,20 @@ def trained(module: Any, context: Context) -> Path:
     made = context.artifact if made is None else Path(made)
     if not made.exists():
         raise OwnCodeError(f"the own code's train gave {made}, which is not there: write the artifact first")
-    if made.is_dir():
-        hidden = sorted(p.relative_to(made).as_posix() for p in made.rglob(".*"))
+    if made.resolve() != context.artifact.resolve():  # written elsewhere: kept with the round
+        if context.artifact.exists():
+            raise OwnCodeError(
+                f"the own code's train wrote {context.artifact.name} and gave {made}: give one artifact, "
+                "written where context.artifact says or anywhere else"
+            )
+        (shutil.copytree if made.is_dir() else shutil.copy2)(made, context.artifact)
+    if context.artifact.is_dir():
+        hidden = sorted(p.relative_to(context.artifact).as_posix() for p in context.artifact.rglob(".*"))
         if hidden:
             raise OwnCodeError(
                 f"the artifact holds hidden files ({', '.join(hidden[:3])}): they are left out of its digest and "
                 "version, so a change to them would go unseen. Name them without a leading dot"
             )
-    if made.resolve() != context.artifact.resolve():  # written elsewhere: kept with the round
-        (shutil.copytree if made.is_dir() else shutil.copy2)(made, context.artifact)
     return context.artifact
 
 

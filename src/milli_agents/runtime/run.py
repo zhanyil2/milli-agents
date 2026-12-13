@@ -351,6 +351,7 @@ def paper(
     froms: dict[str, datetime] | None = None
     last = end
     fresh: dict[str, list[datetime]] = {}
+    known: dict[str, list[datetime]] = {}  # each asset's latest bar times, across moments
     for at in times:
         clock.wait_until(at)
         if clock.now() - at >= step:
@@ -366,7 +367,7 @@ def paper(
             froms = {name: since[name] if begins is None else begins for name, begins in froms.items()}
         if run.broker is None:
             run.check_calls(market, len(times))  # the assets known at its first moment
-        for asset in fresh_at(market, at, team.env.step):
+        for asset in fresh_at(market, at, team.env.step, known):
             fresh.setdefault(asset, []).append(at)
         if not run.trade(market, at):
             say(f"{stamp(at)}: stopped: {run.stopped}")
@@ -384,18 +385,22 @@ def paper(
     return replace(run.ran(), fresh={asset: tuple(ats) for asset, ats in fresh.items()})
 
 
-def fresh_at(market: Market, at: datetime, step: str) -> list[str]:
+def fresh_at(market: Market, at: datetime, step: str, known: dict[str, list[datetime]] | None = None) -> list[str]:
     """The assets of `market` with new data at `at`: a bar known less than a step ago, or less
-    than the time between its last two bars (a daily bar, a day). Past it the team decides on the
-    last price known, which is no new time on paper. The time between bars, not a bar's own span,
-    since that would count a source's delay too."""
+    than the shortest time between its last few bars (a daily bar, a day). Past it the team decides
+    on the last price known, which is no new time on paper. The time between bars, not a bar's own
+    span, since that would count a source's delay too; the shortest, so a hole just before the
+    data ends does not stretch it. `known` keeps the bar times seen at earlier moments of a run, for
+    a market narrowed to the bars its agents are still shown."""
     reach = timedelta(seconds=seconds(step))
+    known = {} if known is None else known
     view = market.view(at)
     fresh = []
     for asset in market.assets:
-        bars = view.bars(asset, last=2)
-        if bars:
-            apart = bars[-1].at - bars[0].at if len(bars) == 2 else reach
-            if at - bars[-1].at < max(reach, apart):
+        times = sorted({*known.get(asset, ()), *(bar.at for bar in view.bars(asset, last=4))})[-4:]
+        known[asset] = times
+        if times:
+            gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
+            if at - times[-1] < max(reach, min(gaps, default=reach)):
                 fresh.append(asset)
     return fresh

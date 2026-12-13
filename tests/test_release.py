@@ -537,7 +537,7 @@ def test_a_release_whose_judged_code_changed_is_not_run(learned, tmp_path, capsy
     assert "is not the candidate its lineage names now" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("damage", ["current", "before", "candidate", "status"])
+@pytest.mark.parametrize("damage", ["current", "before", "candidate", "status", "times"])
 def test_a_series_file_edited_by_hand_is_said_in_words(learned, tmp_path, capsys, damage):
     series = tmp_path / "series" / "trader"
     if damage in ("current", "before"):
@@ -559,7 +559,7 @@ def test_a_series_file_edited_by_hand_is_said_in_words(learned, tmp_path, capsys
     capsys.readouterr()
     assert main(args) == 2
     err = capsys.readouterr().err
-    assert "Traceback" not in err and ("is ill-formed" in err or "cannot be read" in err), err
+    assert "Traceback" not in err and ("was edited by hand" in err or "cannot be read" in err), err
 
 
 def test_a_paper_run_recorded_without_when_data_came_is_not_counted(learned, tmp_path, capsys):
@@ -570,3 +570,36 @@ def test_a_paper_run_recorded_without_when_data_came_is_not_counted(learned, tmp
     path.write_text(json.dumps(paper), encoding="utf-8")
     assert main(["release", str(learned), "--round", "1"]) == 2
     assert "round-001-1.sqlite: written by an earlier version" in capsys.readouterr().err
+
+
+def test_a_hole_before_the_data_ends_does_not_stretch_what_counts_as_new():
+    from milli_agents.market import Market
+    from milli_agents.runtime.run import fresh_at
+    from milli_agents.sources import Bar
+
+    start, day = utc("2026-01-05T00:00:00Z"), timedelta(days=1)
+    days = [1, 2, 3, 4, 5, 8]  # a week of daily bars, a weekend, one bar on Monday, then nothing
+    bars = Market([Bar("SPY", start + d * day, 600.0, start=start + (d - 1) * day) for d in days])
+    monday = start + 8 * day
+    assert fresh_at(bars, monday + 0.5 * day, "1h") == ["SPY"]
+    assert fresh_at(bars, monday + 1.5 * day, "1h") == []  # a day's bars, not the weekend's three days
+    # A run keeps the bar times it has seen, for a market later narrowed to the latest bar only.
+    known: dict = {}
+    assert fresh_at(bars, start + 5.5 * day, "3h", known) == ["SPY"]
+    latest = Market([Bar("SPY", start + 6 * day, 601.0, start=start + 5 * day)])
+    assert fresh_at(latest, start + 6.5 * day, "3h") == []  # alone, a bar a step old is stale
+    assert fresh_at(latest, start + 6.5 * day, "3h", known) == ["SPY"]  # but the bars came a day apart
+
+
+def test_an_own_code_artifact_given_and_written_both_is_refused(tmp_path, capsys):
+    both = FLAT.replace(
+        '    context.artifact.write_text("{}", encoding="utf-8")',
+        "    context.artifact.mkdir()\n"
+        '    (context.artifact / "table.json").write_text("{}", encoding="utf-8")\n'
+        '    other = context.artifact.parent / "elsewhere.json"\n'
+        '    other.write_text("{}", encoding="utf-8")\n'
+        "    return other",
+    )
+    assert both != FLAT
+    assert main(["rounds", str(own(tmp_path, both))]) == 1
+    assert "give one artifact" in capsys.readouterr().out
