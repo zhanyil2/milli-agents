@@ -417,7 +417,7 @@ class OnnxPolicy:
             raise ModelError(
                 f"{named} does not say which features it learned on: an ONNX policy carries "
                 f'features_version "{FEATURES}" in its metadata, as the trainers write it '
-                "(the README says how to add it to a file of your own)"
+                "(how to add it to a file of your own: https://github.com/zhanyil2/milli-agents/blob/main/docs/agents.md)"
             )
         if said != str(FEATURES):
             raise ModelError(

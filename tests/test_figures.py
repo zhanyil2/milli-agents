@@ -1,4 +1,4 @@
-"""The README's figures are what `docs/figures/make_figures.py` draws from the code, so a
+"""The figures of the pages are what `docs/figures/make_figures.py` draws from the code, so a
 change to the rewards or the report that moves a number fails here until they are drawn again."""
 
 from __future__ import annotations
@@ -28,10 +28,22 @@ def test_the_figures_are_what_the_code_draws():
         assert on_disk == content, f"{name} is out of date: run python docs/figures/make_figures.py"
 
 
-def test_the_readme_shows_every_figure_in_both_themes():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    pictures = re.findall(
-        r'srcset="docs/figures/([a-z-]+)-dark\.svg">\s*<img alt="[^"]+" src="docs/figures/\1-light\.svg"', readme
-    )
+PAGES = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+DARK = r'<source media="\(prefers-color-scheme: dark\)" srcset="([^"]+)-dark\.svg">'
+PICTURE = re.compile(DARK + r'\s*<img alt="[^"]+" src="([^"]+)-light\.svg"')
+
+
+def test_the_pages_show_every_figure_in_both_themes():
+    shown = []
+    for page in PAGES:
+        text = page.read_text(encoding="utf-8")
+        pictures = PICTURE.findall(text)
+        assert len(pictures) == text.count("srcset="), page.name  # every picture has its dark and light version
+        for dark, light in pictures:
+            assert dark == light, (page.name, dark, light)
+            for theme in ("dark", "light"):
+                figure = (page.parent / f"{dark}-{theme}.svg").resolve()
+                assert figure.parent == FIGURES.resolve() and figure.is_file(), (page.name, dark)
+            shown.append(Path(dark).name)
     svgs = {name.rsplit("-", 1)[0] for name in drawn() if name.endswith(".svg")}
-    assert sorted(pictures) == sorted(svgs)
+    assert sorted(shown) == sorted(svgs)
