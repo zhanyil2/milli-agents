@@ -526,8 +526,8 @@ def test_the_commands_run_as_a_program_whatever_the_console(tmp_path, encoding):
     assert missing.returncode == 2 and b"not found" in missing.stderr and b"Traceback" not in missing.stderr
 
 
-def test_the_readme_states_the_digest_of_the_sample_day():
-    assert DIGEST in (HERE.parent / "README.md").read_text(encoding="utf-8")
+def test_the_journal_page_states_the_digest_of_the_sample_day():
+    assert DIGEST in (HERE.parent / "docs" / "journal.md").read_text(encoding="utf-8")
 
 
 # --------------------------------------------- what the independent review found

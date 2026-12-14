@@ -27,7 +27,7 @@ from milli_agents.sources import ADAPTERS, Bar, NewsItem, Source, Terms, adapter
 pytestmark = pytest.mark.portability
 
 HERE = Path(__file__).resolve().parent
-README = HERE.parent / "README.md"
+DATA_PAGE = HERE.parent / "docs" / "data.md"
 T0 = "2026-01-05T00:00:00Z"
 SAMPLE_DIGEST = "sha256:078df1b18c97ff89b294eba7c6fcc7c7c46436ce6ac2d58c01a6c464d8fef85b"
 LONG_DIGEST = "sha256:8ae797004ac0e25ebf27037ac5e708f8c0278889c3ba5a95a943af842f3ff7a2"
@@ -339,11 +339,11 @@ def test_terms_that_say_enough_can_be_written():
         Terms(of="you", relies_on=SAID, url="ftp://x.example")  # where your own data's terms have an address
 
 
-def test_the_readme_shows_every_adapter_s_terms_as_the_adapter_states_them():
+def test_the_data_page_shows_every_adapter_s_terms_as_the_adapter_states_them():
     # Each adapter has its own row, and the row says whose data it is and what the adapter
     # relies on in the adapter's own words: not another adapter's, and not last year's.
     rows = {}
-    data = README.read_text(encoding="utf-8").split("\n## Data\n")[1].split("\n## ")[0]
+    data = DATA_PAGE.read_text(encoding="utf-8")
     for text in data.splitlines():
         cells = [cell.strip() for cell in text.strip().strip("|").split("|")]
         if text.startswith("| `") and len(cells) == 3:

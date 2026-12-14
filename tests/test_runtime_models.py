@@ -371,7 +371,8 @@ def test_an_onnx_policy_must_say_it_learned_on_the_features_the_runtime_shows(tm
         load_model("unsaid.onnx", tmp_path, "trader", bars=3)
     assert str(caught.value) == (
         "unsaid.onnx does not say which features it learned on: an ONNX policy carries features_version "
-        f'"{VERSION}" in its metadata, as the trainers write it (the README says how to add it to a file of your own)'
+        f'"{VERSION}" in its metadata, as the trainers write it '
+        "(how to add it to a file of your own: https://github.com/zhanyil2/milli-agents/blob/main/docs/agents.md)"
     )
     for other in [str(VERSION + 1), "0", " 1", "1.0", ""]:
         _onnx(tmp_path / "other.onnx", [[0.0], [10.0], [0.0]], [0.0], features=other)
@@ -411,14 +412,14 @@ def test_an_onnx_policy_whose_version_is_given_twice_or_whose_metadata_is_not_te
     assert load_model("once.onnx", tmp_path, "trader", bars=3).answer(ask(answers=None)) is not None
 
 
-def test_the_readme_s_way_to_add_the_version_keeps_the_file_s_other_metadata(tmp_path):
+def test_the_docs_way_to_add_the_version_keeps_the_file_s_other_metadata(tmp_path):
     import re
 
     extras.need("run-onnx", "onnxruntime", "onnx", also=ALSO_ONNX)
     import onnx
 
-    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
-    (code,) = re.findall(r"`(m = onnx\.load\(path\);[^`]*)`", readme)
+    agents = (Path(__file__).resolve().parent.parent / "docs" / "agents.md").read_text(encoding="utf-8")
+    (code,) = re.findall(r"`(m = onnx\.load\(path\);[^`]*)`", agents)
     path = _with_metadata(_onnx(tmp_path / "own.onnx", [[0.0], [10.0], [0.0]], [0.0]), [(b"author", b"me")])
     with pytest.raises(ModelError, match="does not say which features"):
         load_model("own.onnx", tmp_path, "trader", bars=3)

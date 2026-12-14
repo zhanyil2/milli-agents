@@ -81,7 +81,7 @@ class Clock:
 class WallClock(Clock):
     """This machine's clock. A moment is waited for until `settle` after it: an answer is dated in
     whole seconds and a bar takes a moment to settle, so a source hands over a bar that closed at
-    the moment only a little later (see Data in the README)."""
+    the moment only a little later (see docs/data.md)."""
 
     def __init__(
         self, settle: float = 3.0, sleep: Callable[[float], Any] = time.sleep, read: Callable[[], float] = time.time

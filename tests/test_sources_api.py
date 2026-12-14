@@ -487,7 +487,7 @@ def test_the_bars_on_both_edges_of_a_stretch_are_asked_for_and_handed_over():
     )
     mine = open_sources(config, fetch=api, now=lambda: utc("2026-02-01T00:00:00Z"))["mine"]
     assert [stamp(bar.at) for bar in mine.bars(at(5), at(8))] == [at(5), at(6), at(7), at(8)]
-    # Without the length of a bar there is nothing to go back by, and the README says to give it.
+    # Without the length of a bar there is nothing to go back by, and docs/data.md says to give it.
     config = parse_config(
         {
             "purpose": "a test",

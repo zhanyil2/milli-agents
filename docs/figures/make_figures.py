@@ -1,9 +1,9 @@
-"""The README's figures, drawn from the code and from the tests' own markets, so that they
+"""The figures of the pages in docs/, drawn from the code and from the tests' own markets, so that they
 cannot drift from either.
 
     python docs/figures/make_figures.py      # writes docs/figures/*.svg and planted-report.txt
 
-Each figure comes in a light and a dark version, and the README shows the one that matches
+Each figure comes in a light and a dark version, and the page shows the one that matches
 the reader's GitHub theme. `tests/test_figures.py` checks that the files are what this
 script draws. Run it with the package installed (`pip install -e .`).
 """
