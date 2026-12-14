@@ -40,7 +40,7 @@ from typing import Any
 from ..episodes import Episode
 from ..rewards import every_answer
 from ..scoring import mean, single, walk
-from . import TrainingError
+from . import TrainingError, progress, shown_every
 from .llm import TRADER, Llm, PromptOf, decider
 
 CHECKS = 10  # times a round looks at the validation slice, besides before the first step
@@ -149,6 +149,8 @@ def train(
 
     best_score, best_step, best = check(), 0, llm.trainable()
     looked = [[0, best_score]]
+    progress("all_answers", 0, params.steps, validation=best_score)
+    shown = shown_every(params.steps)
     curve: list[list[float]] = []
     flat_steps, started = 0, time.monotonic()
     for step in range(1, params.steps + 1):
@@ -169,11 +171,15 @@ def train(
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         optimizer.step()
         if step % every == 0 or step == params.steps:
-            curve.append([step, float((policy.detach() * reward).sum(dim=1).mean()), float(mass.detach().mean())])
+            expected = float((policy.detach() * reward).sum(dim=1).mean())
+            curve.append([step, expected, float(mass.detach().mean())])
             score = check()
             looked.append([step, score])
             if score > best_score:
                 best_score, best_step, best = score, step, llm.trainable()
+            progress("all_answers", step, params.steps, reward=expected, validation=score)
+        elif step % shown == 0:
+            progress("all_answers", step, params.steps, reward=float((policy.detach() * reward).sum(dim=1).mean()))
     seconds = time.monotonic() - started
     llm.restore(best)
     decide = decider(llm, slot, prompt_of)
