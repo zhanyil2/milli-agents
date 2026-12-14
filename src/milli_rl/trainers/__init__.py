@@ -20,6 +20,9 @@ PPO and SAC, whose every step has one).
 candidate, loads it back from what was written and scores it on the same window, in single
 states and in a sequential replay (`milli_rl.scoring`), and writes `round.json`.
 
+With `MILLI_PROGRESS=1` the all-answers update and GRPO print a `milli-progress` line of JSON every
+step or so (`progress`), which a job's client reads to follow the reward curve while a round trains.
+
 The heavy libraries are extras, imported only when a trainer runs: `python -m pip install
 'milli-agents[rl-llm]'` or `'milli-agents[rl-policy]'`. Without them, the rest of the package
 works and a trainer says which extra it needs.
@@ -31,6 +34,8 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import math
+import os
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -69,6 +74,35 @@ LIBRARIES = (  # as their packages are named: what a round's record lists the ve
     "transformers",
     "trl",
 )
+
+
+PROGRESS_ENV = "MILLI_PROGRESS"  # "1": the language-model trainers print a progress line a step or so
+PROGRESS_MARK = "milli-progress "
+PROGRESS_POINTS = 100  # reward lines a round prints at most, besides those of its looks at the validation slice
+
+
+def progress(trainer: str, step: int, steps: int, **values: Any) -> None:
+    """Print `milli-progress` and a line of JSON when `MILLI_PROGRESS` is 1, so that a job's client can
+    follow a round's reward curve while it trains: the trainer, the step, the round's steps and
+    `values` (the batch's reward, a validation score), each a number or null where it is none or
+    not a finite number. Without the variable nothing is printed. `round.json` keeps the same curve."""
+    if os.environ.get(PROGRESS_ENV) != "1":
+        return
+    if not isinstance(step, int) or not isinstance(steps, int):
+        raise TypeError("a progress line's step and steps are whole numbers")
+    said: dict[str, Any] = {"trainer": trainer, "step": step, "steps": steps}
+    for name, value in values.items():
+        try:
+            number = None if value is None else float(value)
+        except OverflowError:  # an int past any float
+            number = None
+        said[name] = number if number is not None and math.isfinite(number) else None
+    print(PROGRESS_MARK + json.dumps(said, sort_keys=True, allow_nan=False), flush=True)
+
+
+def shown_every(steps: int) -> int:
+    """Every how many steps a round prints its batch's reward: at most `PROGRESS_POINTS` lines."""
+    return max(1, math.ceil(steps / PROGRESS_POINTS))
 
 
 class TrainingError(MarketError):

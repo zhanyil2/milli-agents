@@ -30,7 +30,7 @@ from typing import Any
 from ..episodes import Episode
 from ..rewards import Judged, meaning_of, total
 from ..scoring import mean, single, walk
-from . import TrainingError, need
+from . import TrainingError, need, progress, shown_every
 from .all_answers import CHECKS, draw
 from .llm import TRADER, Llm, PromptOf, decider, generate
 
@@ -126,6 +126,8 @@ def train(
 
     state: dict[str, Any] = {"score": check(), "step": 0, "weights": llm.trainable()}
     looked = [[0, state["score"]]]
+    progress("grpo", 0, params.steps, validation=state["score"])
+    shown = shown_every(params.steps)
 
     class Check(transformers.TrainerCallback):
         def on_step_end(self, args, trainer_state, control, **kwargs):
@@ -135,6 +137,13 @@ def train(
                 looked.append([step, score])
                 if score > state["score"]:
                     state.update(score=score, step=step, weights=llm.trainable())
+                progress("grpo", step, params.steps, validation=score)
+
+        def on_log(self, args, trainer_state, control, logs=None, **kwargs):
+            step = trainer_state.global_step
+            if logs and "grad_norm" in logs and (step % shown == 0 or step == params.steps):
+                zero_std = logs.get("frac_reward_zero_std")
+                progress("grpo", step, params.steps, reward=logs.get("reward"), zero_std=zero_std)
 
     with tempfile.TemporaryDirectory() as scratch:
         config = trl.GRPOConfig(
